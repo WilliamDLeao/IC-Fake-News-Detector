@@ -1,0 +1,23 @@
+# Python Virtual Environments
+.venv/
+venv/
+ENV/
+env/
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Outputs / Temporary Artifacts
+src/outputs/
+outputs/
+*.log
+.coverage
+.pytest_cache/
+
+# OS / Editor files
+.vscode/
+.idea/
+desktop.ini
+Thumbs.db

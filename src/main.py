@@ -95,11 +95,24 @@ def main():
     start_time = time.time()
 
     # 1. Carregamento dos dados
-    central_path = os.path.join("..", "data", "central_de_fatos.csv")
-    if os.path.exists(central_path):
+    src_dir = os.path.dirname(os.path.abspath(__file__))
+    project_root = os.path.abspath(os.path.join(src_dir, ".."))
+
+    central_candidates = [
+        os.path.join(project_root, "data", "central_de_fatos.csv"),
+        os.path.join("data", "central_de_fatos.csv"),
+        os.path.join("..", "data", "central_de_fatos.csv"),
+        "central_de_fatos.csv"
+    ]
+    
+    central_path = None
+    for candidate in central_candidates:
+        if os.path.exists(candidate):
+            central_path = candidate
+            break
+
+    if central_path:
         texts, labels = load_central_dos_fatos(central_path, PORCENTAGEM_ANALISADA)
-    elif os.path.exists("central_de_fatos.csv"):
-        texts, labels = load_central_dos_fatos("central_de_fatos.csv", PORCENTAGEM_ANALISADA)
     else:
         texts, labels = load_true_fake_csvs("True.csv", "Fake.csv", PORCENTAGEM_ANALISADA)
 
@@ -135,7 +148,9 @@ def main():
     y = np.array(labels)
     print(f"✅ Vetor de características combinado: shape {X_combined.shape} ({simhash_features.shape[1]} bits SimHash + {embedding_features.shape[1]} dims Embedding)")
 
-    # 6. Treinamento e Avaliação da MLP
+    # 6. Treinamento e Avaliação da MLP com Gráficos de Aprendizado
+    plots_dir = os.path.join(project_root, "outputs", "plots")
+    
     mlp = NewsMLPClassifier(
         hidden_layer_sizes=(128, 64),
         activation='relu',
@@ -146,16 +161,17 @@ def main():
     
     # Se houver mais de uma classe e amostras suficientes
     if len(np.unique(y)) > 1 and len(y) >= 10:
-        results = mlp.train_and_evaluate(X_combined, y, test_size=0.2)
+        results = mlp.train_and_evaluate(X_combined, y, test_size=0.2, save_plots=True, plots_dir=plots_dir)
     else:
         print("⚠️ Poucas amostras ou apenas 1 classe para divisão treino/teste. Executando ajuste direto...")
         mlp.fit(X_combined, y)
-        preds = mlp.predict(X_combined)
-        acc = np.mean(preds == y)
-        print(f"🎯 Acurácia no conjunto completo: {acc * 100:.2f}%")
+        metrics = mlp.compute_detailed_metrics(X_combined, y, X_train=X_combined, y_train=y)
+        mlp.print_metrics_dashboard(metrics, title="MÉTRICAS NO CONJUNTO COMPLETO")
+        mlp.save_learning_plots(metrics, output_dir=plots_dir, y_test=y)
 
     total_time = time.time() - start_time
     print(f"\n⏱️ Tempo total de execução: {total_time:.2f} segundos")
+    print(f"📊 Gráficos de aprendizado salvos em: {os.path.abspath(plots_dir)}")
     print("🎉 Pipeline finalizado com sucesso!")
 
 if __name__ == "__main__":

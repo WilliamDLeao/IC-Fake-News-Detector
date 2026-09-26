@@ -403,9 +403,281 @@ class NewsMLPClassifier:
 
         return cv_summary
 
-    def train_and_evaluate(self, X: np.ndarray, y: np.ndarray, test_size: float = 0.2, run_cv: bool = False, cv_folds: int = 5):
+    def save_learning_plots(self, metrics: dict, output_dir: str = "outputs/plots", y_test: np.ndarray = None, y_proba: np.ndarray = None) -> list:
         """
-        Divide os dados em treino/teste, treina a MLP e imprime relatório completo e detalhado de métricas.
+        Gera e salva gráficos detalhados de aprendizado e avaliação em uma pasta específica:
+        1. Curva de Perda (Loss Curve) e Validação ao longo das épocas
+        2. Matriz de Confusão Visual (Heatmap)
+        3. Gráfico de Barras com Todas as Métricas
+        4. Curvas ROC e Precision-Recall (quando aplicável)
+        5. Dashboard Completo Integrado (4 painéis em 1 imagem de alta resolução)
+        """
+        import os
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        from sklearn.metrics import roc_curve, precision_recall_curve
+
+        os.makedirs(output_dir, exist_ok=True)
+        saved_files = []
+
+        # Estilo padrão limpo
+        plt.rcParams.update({'font.sans-serif': 'DejaVu Sans', 'font.size': 10})
+
+        # ==========================================
+        # 1. Gráfico da Curva de Perda (Loss Curve)
+        # ==========================================
+        loss_curve = metrics.get('learning_dynamics', {}).get('loss_curve', [])
+        val_scores = metrics.get('learning_dynamics', {}).get('validation_scores', [])
+
+        if loss_curve and len(loss_curve) > 0:
+            fig, ax1 = plt.subplots(figsize=(8, 5))
+            epochs = range(1, len(loss_curve) + 1)
+
+            color = '#1f77b4'
+            ax1.set_xlabel('Época / Iteração', fontweight='bold')
+            ax1.set_ylabel('Loss de Treinamento (Cross-Entropy)', color=color, fontweight='bold')
+            line1 = ax1.plot(epochs, loss_curve, color=color, linewidth=2.2, label='Loss Treino', marker='o', markersize=3)
+            ax1.tick_params(axis='y', labelcolor=color)
+            ax1.grid(True, linestyle='--', alpha=0.6)
+
+            lines = line1
+            labels_legend = [l.get_label() for l in lines]
+
+            if val_scores and len(val_scores) > 0:
+                ax2 = ax1.twinx()
+                color_val = '#ff7f0e'
+                ax2.set_ylabel('Score de Validação Interna', color=color_val, fontweight='bold')
+                val_epochs = range(1, len(val_scores) + 1)
+                line2 = ax2.plot(val_epochs, val_scores, color=color_val, linewidth=2.0, linestyle='--', label='Acurácia Validação', marker='s', markersize=3)
+                ax2.tick_params(axis='y', labelcolor=color_val)
+                lines = line1 + line2
+                labels_legend = [l.get_label() for l in lines]
+
+            ax1.legend(lines, labels_legend, loc='best', framealpha=0.9)
+            plt.title('Curva de Aprendizado da MLP (Convergência de Perda)', fontsize=12, fontweight='bold', pad=12)
+            plt.tight_layout()
+            
+            loss_file = os.path.join(output_dir, 'learning_loss_curve.png')
+            plt.savefig(loss_file, dpi=300)
+            plt.close(fig)
+            saved_files.append(loss_file)
+
+        # ==========================================
+        # 2. Matriz de Confusão Visual (Heatmap)
+        # ==========================================
+        cm = metrics.get('confusion_matrix', None)
+        if cm is not None:
+            fig, ax = plt.subplots(figsize=(6, 5))
+            cax = ax.matshow(cm, cmap='Blues', alpha=0.85)
+            fig.colorbar(cax)
+
+            class_labels = ['Fato (0)', 'Fake (1)'] if cm.shape == (2, 2) else [f'Classe {i}' for i in range(cm.shape[0])]
+            ax.set_xticks(range(len(class_labels)))
+            ax.set_yticks(range(len(class_labels)))
+            ax.set_xticklabels(class_labels, fontweight='bold')
+            ax.set_yticklabels(class_labels, fontweight='bold')
+
+            # Preenchimento numérico e percentual
+            total_samples = np.sum(cm)
+            for i in range(cm.shape[0]):
+                for j in range(cm.shape[1]):
+                    val = cm[i, j]
+                    pct = (val / total_samples * 100) if total_samples > 0 else 0
+                    text_color = "white" if val > (cm.max() / 2) else "black"
+                    ax.text(j, i, f"{val}\n({pct:.1f}%)", ha="center", va="center", color=text_color, fontweight='bold', fontsize=11)
+
+            plt.title('Matriz de Confusão (Predito vs Real)', fontsize=12, fontweight='bold', pad=16)
+            plt.xlabel('Predição do Modelo', fontweight='bold', labelpad=8)
+            plt.ylabel('Classe Real (Gabarito)', fontweight='bold', labelpad=8)
+            plt.tight_layout()
+
+            cm_file = os.path.join(output_dir, 'confusion_matrix.png')
+            plt.savefig(cm_file, dpi=300)
+            plt.close(fig)
+            saved_files.append(cm_file)
+
+        # ==========================================
+        # 3. Gráfico de Barras de Métricas Gerais
+        # ==========================================
+        metric_names = []
+        metric_values = []
+        colors = []
+
+        plot_candidates = [
+            ('Acurácia Global', metrics.get('accuracy'), '#2ca02c'),
+            ('Acurácia Balanceada', metrics.get('balanced_accuracy'), '#34bf49'),
+            ('F1-Score (Weighted)', metrics.get('f1_score_weighted'), '#1f77b4'),
+            ('F1-Score (Macro)', metrics.get('f1_score_macro'), '#17becf'),
+            ('Precisão (Weighted)', metrics.get('precision_weighted'), '#9467bd'),
+            ('Recall (Weighted)', metrics.get('recall_weighted'), '#8c564b'),
+            ('Especificidade', metrics.get('specificity'), '#e377c2'),
+            ('ROC-AUC Score', metrics.get('roc_auc'), '#ff7f0e'),
+            ('PR-AUC (Avg Precision)', metrics.get('pr_auc_avg_precision'), '#bcbd22'),
+            ('Matthews Corr (MCC)', metrics.get('mcc'), '#7f7f7f'),
+        ]
+
+        for name, val, col in plot_candidates:
+            if val is not None:
+                metric_names.append(name)
+                metric_values.append(val * 100 if val <= 1.0 and val >= -1.0 else val)
+                colors.append(col)
+
+        if metric_names:
+            fig, ax = plt.subplots(figsize=(9, 6))
+            bars = ax.barh(metric_names[::-1], metric_values[::-1], color=colors[::-1], edgecolor='black', height=0.65)
+            ax.set_xlim(-10, 110)
+            ax.set_xlabel('Desempenho (%) / Score', fontweight='bold')
+            ax.set_title('Resumo Geral de Desempenho e Métricas de Aprendizado', fontsize=12, fontweight='bold')
+            ax.grid(axis='x', linestyle='--', alpha=0.6)
+
+            for bar in bars:
+                width = bar.get_width()
+                label_x = width + 1.5 if width >= 0 else width - 6.0
+                ax.text(label_x, bar.get_y() + bar.get_height() / 2, f"{width:.2f}%" if width >= 0 else f"{width:.2f}",
+                        va='center', ha='left' if width >= 0 else 'right', fontweight='bold', fontsize=9)
+
+            plt.tight_layout()
+            bar_file = os.path.join(output_dir, 'metrics_summary_barchart.png')
+            plt.savefig(bar_file, dpi=300)
+            plt.close(fig)
+            saved_files.append(bar_file)
+
+        # ==========================================
+        # 4. Curvas ROC e Precision-Recall
+        # ==========================================
+        if y_test is not None and y_proba is not None and len(np.unique(y_test)) == 2:
+            try:
+                y_scores = y_proba[:, 1] if y_proba.ndim == 2 else y_proba
+                fpr_vals, tpr_vals, _ = roc_curve(y_test, y_scores)
+                prec_vals, rec_vals, _ = precision_recall_curve(y_test, y_scores)
+                roc_val = metrics.get('roc_auc', 0.0)
+                pr_val = metrics.get('pr_auc_avg_precision', 0.0)
+
+                fig, (ax_roc, ax_pr) = plt.subplots(1, 2, figsize=(12, 5))
+
+                # ROC
+                ax_roc.plot(fpr_vals, tpr_vals, color='#1f77b4', linewidth=2.2, label=f'MLP (AUC = {roc_val:.3f})')
+                ax_roc.plot([0, 1], [0, 1], color='grey', linestyle='--', label='Aleatório (AUC = 0.50)')
+                ax_roc.set_xlabel('Taxa de Falso Positivo (FPR)', fontweight='bold')
+                ax_roc.set_ylabel('Taxa de Verdadeiro Positivo (TPR / Recall)', fontweight='bold')
+                ax_roc.set_title('Curva ROC (Receiver Operating Characteristic)', fontweight='bold')
+                ax_roc.legend(loc='lower right')
+                ax_roc.grid(True, linestyle='--', alpha=0.6)
+
+                # Precision-Recall
+                ax_pr.plot(rec_vals, prec_vals, color='#2ca02c', linewidth=2.2, label=f'MLP (AP = {pr_val:.3f})')
+                baseline = np.mean(y_test)
+                ax_pr.axhline(baseline, color='grey', linestyle='--', label=f'Baseline ({baseline:.2f})')
+                ax_pr.set_xlabel('Recall (Sensibilidade)', fontweight='bold')
+                ax_pr.set_ylabel('Precisão', fontweight='bold')
+                ax_pr.set_title('Curva Precision-Recall', fontweight='bold')
+                ax_pr.legend(loc='lower left')
+                ax_pr.grid(True, linestyle='--', alpha=0.6)
+
+                plt.tight_layout()
+                curves_file = os.path.join(output_dir, 'roc_and_pr_curves.png')
+                plt.savefig(curves_file, dpi=300)
+                plt.close(fig)
+                saved_files.append(curves_file)
+            except Exception:
+                pass
+
+        # ==========================================
+        # 5. Dashboard Completo Integrado (Multi-Painel)
+        # ==========================================
+        fig, axs = plt.subplots(2, 2, figsize=(14, 10))
+        fig.suptitle('DASHBOARD COMPLETO DE APRENDIZADO E AVALIAÇÃO - FAKE NEWS DETECTOR', fontsize=14, fontweight='bold', y=0.98)
+
+        # Painel 1: Curva de Perda
+        if loss_curve and len(loss_curve) > 0:
+            axs[0, 0].plot(range(1, len(loss_curve) + 1), loss_curve, color='#1f77b4', linewidth=2.0, marker='o', markersize=3, label='Loss Treino')
+            axs[0, 0].set_title('1. Curva de Perda (Loss Convergence)', fontweight='bold')
+            axs[0, 0].set_xlabel('Iterações / Épocas')
+            axs[0, 0].set_ylabel('Loss')
+            axs[0, 0].grid(True, linestyle='--', alpha=0.6)
+            axs[0, 0].legend()
+        else:
+            axs[0, 0].text(0.5, 0.5, 'Dados de perda não disponíveis', ha='center', va='center')
+
+        # Painel 2: Matriz de Confusão
+        if cm is not None:
+            cax = axs[0, 1].matshow(cm, cmap='Blues', alpha=0.85)
+            class_labels = ['Fato (0)', 'Fake (1)'] if cm.shape == (2, 2) else [f'C{i}' for i in range(cm.shape[0])]
+            axs[0, 1].set_xticks(range(len(class_labels)))
+            axs[0, 1].set_yticks(range(len(class_labels)))
+            axs[0, 1].set_xticklabels(class_labels, fontweight='bold')
+            axs[0, 1].set_yticklabels(class_labels, fontweight='bold')
+            total_samples = np.sum(cm)
+            for i in range(cm.shape[0]):
+                for j in range(cm.shape[1]):
+                    val = cm[i, j]
+                    pct = (val / total_samples * 100) if total_samples > 0 else 0
+                    axs[0, 1].text(j, i, f"{val}\n({pct:.1f}%)", ha="center", va="center",
+                                  color="white" if val > (cm.max() / 2) else "black", fontweight='bold')
+            axs[0, 1].set_title('2. Matriz de Confusão', fontweight='bold', pad=12)
+            axs[0, 1].set_xlabel('Predição do Modelo')
+            axs[0, 1].set_ylabel('Classe Real')
+
+        # Painel 3: Métricas
+        if metric_names:
+            bars = axs[1, 0].barh(metric_names[::-1], metric_values[::-1], color=colors[::-1], edgecolor='black', height=0.6)
+            axs[1, 0].set_xlim(-10, 110)
+            axs[1, 0].set_title('3. Métricas de Classificação (%)', fontweight='bold')
+            axs[1, 0].set_xlabel('Score (%)')
+            axs[1, 0].grid(axis='x', linestyle='--', alpha=0.6)
+            for bar in bars:
+                w = bar.get_width()
+                axs[1, 0].text(w + 1.5 if w >= 0 else w - 6.0, bar.get_y() + bar.get_height()/2,
+                               f"{w:.1f}%" if w >= 0 else f"{w:.1f}", va='center', fontsize=8, fontweight='bold')
+
+        # Painel 4: Diagnóstico de Generalização & Treino vs Teste
+        gap = metrics.get('generalization_gap', {})
+        if gap:
+            cat = ['Acurácia', 'F1-Score']
+            train_vals = [gap['train_accuracy'] * 100, gap['train_f1'] * 100]
+            test_vals = [gap['test_accuracy'] * 100, gap['test_f1'] * 100]
+            x_pos = np.arange(len(cat))
+            width = 0.35
+            axs[1, 1].bar(x_pos - width/2, train_vals, width, label='Treino', color='#1f77b4', edgecolor='black')
+            axs[1, 1].bar(x_pos + width/2, test_vals, width, label='Teste', color='#ff7f0e', edgecolor='black')
+            axs[1, 1].set_xticks(x_pos)
+            axs[1, 1].set_xticklabels(cat, fontweight='bold')
+            axs[1, 1].set_ylim(0, 115)
+            axs[1, 1].set_ylabel('Desempenho (%)', fontweight='bold')
+            axs[1, 1].set_title('4. Diagnóstico de Generalização (Treino vs Teste)', fontweight='bold')
+            axs[1, 1].legend()
+            axs[1, 1].grid(axis='y', linestyle='--', alpha=0.6)
+            for i in range(len(cat)):
+                axs[1, 1].text(x_pos[i] - width/2, train_vals[i] + 2, f"{train_vals[i]:.1f}%", ha='center', fontweight='bold', fontsize=9)
+                axs[1, 1].text(x_pos[i] + width/2, test_vals[i] + 2, f"{test_vals[i]:.1f}%", ha='center', fontweight='bold', fontsize=9)
+        else:
+            axs[1, 1].text(0.5, 0.5, 'Comparativo treino vs teste', ha='center', va='center')
+
+        plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+        dash_file = os.path.join(output_dir, 'full_evaluation_dashboard.png')
+        plt.savefig(dash_file, dpi=300)
+        plt.close(fig)
+        saved_files.append(dash_file)
+
+        print(f"\n🖼️ Gráficos de aprendizagem gerados e salvos com sucesso em:\n   📁 {os.path.abspath(output_dir)}")
+        for f in saved_files:
+            print(f"   ✅ {os.path.basename(f)}")
+
+        return saved_files
+
+    def train_and_evaluate(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        test_size: float = 0.2,
+        run_cv: bool = False,
+        cv_folds: int = 5,
+        save_plots: bool = True,
+        plots_dir: str = "outputs/plots"
+    ):
+        """
+        Divide os dados em treino/teste, treina a MLP, imprime relatório de métricas e salva gráficos de aprendizagem.
         """
         unique_classes, class_counts = np.unique(y, return_counts=True)
         can_stratify = len(unique_classes) > 1 and np.min(class_counts) >= 2
@@ -433,6 +705,17 @@ class NewsMLPClassifier:
             cv_results = self.evaluate_cross_validation(X, y, cv=cv_folds)
             metrics['cross_validation'] = cv_results
 
+        # Gerar e salvar gráficos
+        if save_plots:
+            y_proba = None
+            try:
+                X_test_scaled = self.scaler.transform(X_test) if self.scaler is not None else X_test
+                y_proba = self.mlp.predict_proba(X_test_scaled)
+            except Exception:
+                pass
+            saved_plots = self.save_learning_plots(metrics, output_dir=plots_dir, y_test=y_test, y_proba=y_proba)
+            metrics['saved_plots'] = saved_plots
+
         metrics['model'] = self.mlp
         return metrics
 
@@ -449,4 +732,5 @@ class NewsMLPClassifier:
         if self.scaler is not None:
             X = self.scaler.transform(X)
         return self.mlp.predict_proba(X)
+
 

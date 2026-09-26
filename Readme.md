@@ -100,49 +100,71 @@ Responsável pela limpeza e padronização das notícias em português:
 
 ---
 
-## 📦 Instalação das Dependências
+## 📦 Instalação e Ambiente Virtual (`.venv`)
 
-Você pode instalar as dependências de forma automática ou manual.
+Você pode configurar o ambiente virtual e instalar as dependências de forma automática ou manual.
 
-### Opção 1: Instalação Automática (Recomendada)
+### Opção 1: Configuração Automática do `.venv` (Recomendada)
 
-- **No Windows (prompt ou 2 cliques):**
+- **No Windows:**
+  Execute o script instalador (cria o `.venv` e instala tudo automaticamente):
   ```cmd
-  setup.bat
+  src\setup.bat
   ```
-  *ou execute diretamente via Python:*
+  *ou execute diretamente via Python a partir da raiz:*
   ```cmd
-  python install_dependencies.py
+  python src\install_dependencies.py
   ```
 
 - **No Linux / macOS:**
   ```bash
-  chmod +x setup.sh
-  ./setup.sh
+  chmod +x src/setup.sh
+  ./src/setup.sh
   ```
 
-### Opção 2: Instalação Manual via Pip
+---
+
+### Opção 2: Configuração Manual do `.venv`
 
 ```bash
-pip install -r requirements.txt
+# 1. Criar o ambiente virtual na raiz
+python -m venv .venv
+
+# 2. Ativar o ambiente virtual:
+# No Windows (PowerShell / CMD):
+.venv\Scripts\activate
+
+# No Linux / macOS:
+source .venv/bin/activate
+
+# 3. Instalar as dependências:
+pip install -r src/requirements.txt
 ```
 
 ---
 
 ## 🏃 Como Executar
 
-### 1. Executar os Testes Rápidos
+Com o ambiente virtual ativado (ou apontando para o Python da `.venv`):
 
-Para validar se todos os módulos, dimensões de vetores e a MLP estão funcionando corretamente:
+### 1. Executar os Testes Rápidos e Métricas de Aprendizado
+A partir da pasta raiz do projeto:
 ```bash
-python test_suite.py
+# Com o venv ativado:
+python src/test_suite.py
+
+# Ou chamando diretamente o executável do venv no Windows:
+.venv\Scripts\python.exe src\test_suite.py
 ```
 
-### 2. Executar o Pipeline Completo
-
-Para carregar os dados, normalizar, gerar assinaturas, concatenar e treinar a MLP:
+### 2. Executar o Pipeline Completo (Detector + Treinamento)
+A partir da pasta raiz do projeto:
 ```bash
-python main.py
+# Com o venv ativado:
+python src/main.py
+
+# Ou chamando diretamente o executável do venv no Windows:
+.venv\Scripts\python.exe src\main.py
 ```
 
 ---

@@ -2,8 +2,8 @@ import re
 
 class NewsNormalizer:
     """
-    Normalizador de notícias adaptado para o idioma português e para o dataset Central dos Fatos
-    (Boatos.org, G1 Fato ou Fake, Aos Fatos, Agência Lupa, Estadão Verifica, Projeto Comprova).
+    Normalizador de notícias adaptado para o idioma português e para os datasets Fake.br-Corpus (NILC/USP)
+    e Central dos Fatos (Boatos.org, G1 Fato ou Fake, Aos Fatos, Agência Lupa, Estadão Verifica, Projeto Comprova).
     """
     def __init__(self):
         self.patterns = {
@@ -75,6 +75,8 @@ class NewsNormalizer:
     def normalize_news(self, text: str, is_true_news: bool = False) -> str:
         if not isinstance(text, str):
             return ""
+        
+        text = text.lstrip('\ufeff')
         
         # ETAPA 1: Remover prefixos de agências de notícias e autorias
         if is_true_news:

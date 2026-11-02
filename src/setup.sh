@@ -6,6 +6,8 @@ echo "  INSTALAÇÃO DE DEPENDÊNCIAS - FAKE NEWS DETECTOR"
 echo "============================================================"
 echo ""
 
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 if ! command -v python3 &> /dev/null
 then
     if ! command -v python &> /dev/null
@@ -19,4 +21,4 @@ else
     PYTHON_CMD=python3
 fi
 
-$PYTHON_CMD install_dependencies.py
+"$PYTHON_CMD" "$DIR/install_dependencies.py"

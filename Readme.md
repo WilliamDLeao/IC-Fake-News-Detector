@@ -2,7 +2,7 @@
 
 Sistema avançado de detecção e classificação de notícias falsas (*Fake News*) que combina **assinaturas binárias de similaridade estrutural (SimHash)** e **representações semânticas densas (Embeddings)** através de uma rede neural **Perceptron Multicamadas (MLP)**.
 
-O projeto é adaptado para o idioma português (PT-BR) e totalmente compatível com o dataset **Central dos Fatos** (*Boatos.org, G1 Fato ou Fake, Aos Fatos, Agência Lupa, Estadão Verifica e Projeto Comprova*) e bases convencionais (`True.csv` / `Fake.csv`).
+O projeto é adaptado para o idioma português (PT-BR) com suporte prioritário ao benchmark **Fake.br-Corpus (NILC/USP)** organizado nas pastas `data/fake/` e `data/true/` (7.200 notícias alinhadas e balanceadas), mantendo compatibilidade com o dataset **Central dos Fatos** e bases convencionais (`True.csv` / `Fake.csv`).
 
 ---
 
@@ -11,6 +11,7 @@ O projeto é adaptado para o idioma português (PT-BR) e totalmente compatível 
 ```
                         ┌──────────────────────────────┐
                         │   Texto da Notícia Bruta     │
+                        │  (Fake.br-Corpus fake/ true) │
                         └──────────────┬───────────────┘
                                        │
                                        ▼
@@ -24,7 +25,7 @@ O projeto é adaptado para o idioma português (PT-BR) e totalmente compatível 
                     ▼                                     ▼
      ┌─────────────────────────────┐       ┌─────────────────────────────┐
      │    FingerprintGenerator     │       │     EmbeddingGenerator      │
-     │   Assinatura SimHash 64b    │       │     Embedding Denso 128d    │
+     │   Assinatura SimHash 512b   │       │     Embedding Denso 128d    │
      │      [0.0, 1.0, 1.0, ...]   │       │     [0.34, -0.12, 0.88...]  │
      └──────────────┬──────────────┘       └──────────────┬──────────────┘
                     │                                     │
@@ -32,7 +33,7 @@ O projeto é adaptado para o idioma português (PT-BR) e totalmente compatível 
                                        │ (Concatenação np.hstack)
                                        ▼
                         ┌──────────────────────────────┐
-                        │  Vetor Combinado (192 dims)  │
+                        │  Vetor Combinado (640 dims)  │
                         └──────────────┬───────────────┘
                                        │
                                        ▼
@@ -54,17 +55,24 @@ O projeto é adaptado para o idioma português (PT-BR) e totalmente compatível 
 
 ```
 Fake-News-Detector/
-├── install_dependencies.py   # Script multiplataforma de instalação de dependências
-├── setup.bat                 # Instalador em 1 clique para Windows
-├── setup.sh                  # Instalador para Linux / macOS
-├── requirements.txt          # Lista de dependências Python
-├── news_normalizer.py        # Normalizador de texto e limpeza do Central dos Fatos
-├── fingerprintgenerator.py   # Gerador de SimHash e vetores binários
-├── embedding_generator.py    # Gerador de embeddings semânticos (TF-IDF+SVD / Transformers)
-├── mlp_model.py              # Concatenação de features e rede neural MLP
-├── main.py                   # Pipeline principal de execução e treinamento
-├── test_suite.py             # Bateria de testes unitários e de integração
-└── constant.py               # Configurações globais (ex: % de dados analisados)
+├── data/
+│   ├── fake/                 # 3.600 arquivos .txt de Fake News (Fake.br-Corpus)
+│   └── true/                 # 3.600 arquivos .txt de Notícias Reais (Fake.br-Corpus)
+├── outputs/
+│   ├── fingerprints/         # Saídas de SimHash e comparações
+│   └── plots/                # Gráficos de convergência, ROC/PR e métricas
+├── src/
+│   ├── install_dependencies.py # Script multiplataforma de instalação de dependências
+│   ├── setup.bat               # Instalador em 1 clique para Windows
+│   ├── setup.sh                # Instalador para Linux / macOS
+│   ├── requirements.txt        # Lista de dependências Python
+│   ├── news_normalizer.py      # Normalizador de texto e entidades PT-BR
+│   ├── fingerprintgenerator.py # Gerador de SimHash e vetores binários
+│   ├── embedding_generator.py  # Gerador de embeddings semânticos (TF-IDF+SVD / Transformers)
+│   ├── mlp_model.py            # Concatenação de features e rede neural MLP
+│   ├── main.py                 # Pipeline principal de execução e treinamento
+│   ├── test_suite.py           # Bateria de testes unitários e de integração
+│   └── constant.py             # Configurações globais (ex: % de dados analisados)
 ```
 
 ---
@@ -85,7 +93,7 @@ Responsável pela limpeza e padronização das notícias em português:
 ### 2. `FingerprintGenerator` (`fingerprintgenerator.py`)
 - Divide o texto em $n$-gramas de 4 caracteres.
 - Gera hashes criptográficos combinados com SHA-512.
-- Produz a **assinatura binária SimHash** como um vetor NumPy contendo valores `0.0` e `1.0` (ex: 64 ou 128 dimensões).
+- Produz a **assinatura binária SimHash** como um vetor NumPy contendo valores `0.0` e `1.0` (padrão: 512 dimensões).
 
 ### 3. `EmbeddingGenerator` (`embedding_generator.py`)
 - Extrai representações semânticas contínuas.
@@ -171,11 +179,14 @@ python src/main.py
 
 ## 📊 Configurações (`constant.py`)
 
-No arquivo `constant.py`, você pode ajustar a porcentagem da base a ser utilizada:
+No arquivo `constant.py`, você pode ajustar a porcentagem da base e o tamanho em bits da fingerprint SimHash:
 
 ```python
 # Percentual de dados carregados do dataset para análise e treino
 PORCENTAGEM_ANALISADA = 0.1  # 10% da base (ou 1.0 para 100%)
+
+# Tamanho padrão das fingerprints SimHash em bits
+FINGERPRINT_BITS = 512
 ```
 
 ---
@@ -192,9 +203,9 @@ from mlp_model import NewsMLPClassifier
 normalizer = NewsNormalizer()
 texts_norm = [normalizer.normalize_news(t) for t in raw_texts]
 
-# 2. Gerar vetor binário SimHash (64 bits)
-fp_gen = FingerprintGenerator(hash_sizes=[64])
-simhash_feats = fp_gen.generate_simhash_matrix(texts_norm, bits=64)
+# 2. Gerar vetor binário SimHash (512 bits)
+fp_gen = FingerprintGenerator(hash_sizes=[512])
+simhash_feats = fp_gen.generate_simhash_matrix(texts_norm, bits=512)
 
 # 3. Gerar embedding denso (128 dimensões)
 emb_gen = EmbeddingGenerator(method="tfidf_svd", embedding_dim=128)

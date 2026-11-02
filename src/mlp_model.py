@@ -389,7 +389,7 @@ class NewsMLPClassifier:
             scoring['roc_auc'] = 'roc_auc'
 
         X_processed = self.scaler.fit_transform(X) if self.scaler is not None else X
-        scores = cross_validate(self.mlp, X_processed, y, cv=skf, scoring=scoring, n_jobs=-1, error_score='raise')
+        scores = cross_validate(self.mlp, X_processed, y, cv=skf, scoring=scoring, n_jobs=-1, error_score=np.nan)
 
         cv_summary = {}
         print("\n📋 RESULTADOS DA VALIDAÇÃO CRUZADA (Média ± Desvio Padrão):")

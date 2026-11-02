@@ -65,13 +65,15 @@ class EmbeddingGenerator:
         else:
             # TF-IDF + SVD (LSA)
             tfidf_matrix = self.vectorizer.fit_transform(texts)
-            # Garantir que n_components <= min(n_samples, n_features)
             n_samples, n_features = tfidf_matrix.shape
             max_components = min(n_samples - 1, n_features - 1, self.embedding_dim)
-            if max_components < self.embedding_dim and max_components > 0:
-                self.svd = TruncatedSVD(n_components=max_components, random_state=42)
-                
-            embeddings = self.svd.fit_transform(tfidf_matrix)
+            if max_components > 0:
+                if max_components < self.embedding_dim:
+                    self.svd = TruncatedSVD(n_components=max_components, random_state=42)
+                embeddings = self.svd.fit_transform(tfidf_matrix)
+            else:
+                # Caso extremo (1 amostra ou vocabulário insuficiente para redução SVD)
+                embeddings = np.zeros((n_samples, self.embedding_dim), dtype=np.float32)
             return embeddings.astype(np.float32)
 
     def transform(self, texts: list) -> np.ndarray:

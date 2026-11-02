@@ -4,12 +4,12 @@ import os
 import numpy as np
 
 class FingerprintGenerator:
-    def __init__(self, hash_sizes=[64], output_dir="outputs/fingerprints"):
+    def __init__(self, hash_sizes=[512], output_dir="outputs/fingerprints"):
         self.hash_sizes = hash_sizes
         self.output_dir = output_dir
         os.makedirs(self.output_dir, exist_ok=True)
 
-    def generate_simhash_vector(self, code: str, bits: int = 64) -> np.ndarray:
+    def generate_simhash_vector(self, code: str, bits: int = 512) -> np.ndarray:
         """
         Gera a assinatura binária da SimHash como um vetor NumPy (ex: [1.0, 0.0, 1.0, ...]).
         """
@@ -28,14 +28,29 @@ class FingerprintGenerator:
 
         return np.array([1.0 if v > 0 else 0.0 for v in vector], dtype=np.float32)
 
-    def generate_simhash_matrix(self, texts: list, bits: int = 64) -> np.ndarray:
+    def generate_simhash_matrix(self, texts: list, bits: int = 512) -> np.ndarray:
         """
         Gera uma matriz NumPy com as assinaturas binárias de múltiplos textos (shape: [N, bits]).
         """
-        return np.array([self.generate_simhash_vector(text, bits) for text in texts], dtype=np.float32)
+        total = len(texts)
+        if total == 0:
+            return np.empty((0, bits), dtype=np.float32)
 
-    def generate_simhash(self, code, bits):
+        results = []
+        step = max(500, total // 5)
+        for i, text in enumerate(texts):
+            results.append(self.generate_simhash_vector(text, bits))
+            if (i + 1) % step == 0 or (i + 1) == total:
+                print(f"   ⏳ SimHash: {i + 1}/{total} assinaturas geradas ({(i + 1) / total * 100:.1f}%)")
+
+        return np.array(results, dtype=np.float32)
+
+    def generate_simhash(self, code, bits: int = 512):
+        if not code or not isinstance(code, str):
+            return 0
         tokens = self._tokenize(code)
+        if not tokens:
+            return 0
         vector = [0] * bits
 
         for token in tokens:

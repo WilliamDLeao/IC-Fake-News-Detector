@@ -1,46 +1,64 @@
 import time
 import hashlib
 import os
+from collections import Counter
 import numpy as np
 
 class FingerprintGenerator:
-<<<<<<< HEAD
-    def __init__(self, hash_sizes=[64], output_dir="outputs/fingerprints"):
-=======
-    def __init__(self, hash_sizes=[512], output_dir="outputs/fingerprints"):
->>>>>>> 2323873 (feat: documentação, versão com 64 bits e output)
-        self.hash_sizes = hash_sizes
+    """
+    Gerador de fingerprints textuais utilizando o algoritmo SimHash.
+    Converte textos normalizados em assinaturas binárias de tamanho fixo (ex: 512 bits ou 64 bits),
+    preservando propriedades de similaridade estrutural e lexical via Distância de Hamming.
+    """
+    def __init__(self, hash_sizes=None, output_dir="outputs/fingerprints"):
+        if hash_sizes is None:
+            self.hash_sizes = [512]
+        else:
+            self.hash_sizes = hash_sizes
         self.output_dir = output_dir
+        # Cache de bits por (token, bits) para evitar recomputar SHA-512 em n-gramas repetidos.
+        self._token_bit_cache = {}
         os.makedirs(self.output_dir, exist_ok=True)
 
-<<<<<<< HEAD
-    def generate_simhash_vector(self, code: str, bits: int = 64) -> np.ndarray:
-=======
+    def _token_bits(self, token: str, bits: int) -> np.ndarray:
+        """Retorna os bits do token como vetor uint8 (0/1), usando cache global."""
+        cache_key = (token, bits)
+        cached = self._token_bit_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        nbytes = (bits + 7) // 8
+        combined_hash = b''
+        i = 0
+        while len(combined_hash) < nbytes:
+            combined_hash += hashlib.sha512((token + str(i)).encode('utf-8')).digest()
+            i += 1
+
+        raw = np.frombuffer(combined_hash[:nbytes], dtype=np.uint8)
+        cached = np.unpackbits(raw)[:bits]
+        self._token_bit_cache[cache_key] = cached
+        return cached
+
     def generate_simhash_vector(self, code: str, bits: int = 512) -> np.ndarray:
->>>>>>> 2323873 (feat: documentação, versão com 64 bits e output)
         """
-        Gera a assinatura binária da SimHash como um vetor NumPy (ex: [1.0, 0.0, 1.0, ...]).
+        Gera a assinatura binária da SimHash como um vetor NumPy 1D (ex: [1.0, 0.0, 1.0, ...]).
+        Implementação vetorizada: acumula os pesos (+1/-1) por token e aplica o limiar final.
         """
         if not code or not isinstance(code, str):
             return np.zeros(bits, dtype=np.float32)
-            
+
         tokens = self._tokenize(code)
         if not tokens:
             return np.zeros(bits, dtype=np.float32)
-            
-        vector = [0] * bits
-        for token in tokens:
-            hash_bits = self._hash_token_to_bits(token, bits)
-            for i in range(bits):
-                vector[i] += 1 if hash_bits[i] == '1' else -1
 
-        return np.array([1.0 if v > 0 else 0.0 for v in vector], dtype=np.float32)
+        weighted_sum = np.zeros(bits, dtype=np.int64)
+        for token, count in Counter(tokens).items():
+            token_bits = self._token_bits(token, bits).astype(np.int64)
+            weighted_sum += count * (2 * token_bits - 1)
 
-<<<<<<< HEAD
-    def generate_simhash_matrix(self, texts: list, bits: int = 64) -> np.ndarray:
-=======
+        return (weighted_sum > 0).astype(np.float32)
+
     def generate_simhash_matrix(self, texts: list, bits: int = 512) -> np.ndarray:
->>>>>>> 2323873 (feat: documentação, versão com 64 bits e output)
         """
         Gera uma matriz NumPy com as assinaturas binárias de múltiplos textos (shape: [N, bits]).
         """
@@ -57,17 +75,15 @@ class FingerprintGenerator:
 
         return np.array(results, dtype=np.float32)
 
-<<<<<<< HEAD
-    def generate_simhash(self, code, bits):
-        tokens = self._tokenize(code)
-=======
-    def generate_simhash(self, code, bits: int = 512):
+    def generate_simhash(self, code: str, bits: int = 512) -> int:
+        """
+        Gera a assinatura SimHash compactada como um inteiro de tamanho fixo em bits.
+        """
         if not code or not isinstance(code, str):
             return 0
         tokens = self._tokenize(code)
         if not tokens:
             return 0
->>>>>>> 2323873 (feat: documentação, versão com 64 bits e output)
         vector = [0] * bits
 
         for token in tokens:
@@ -78,11 +94,13 @@ class FingerprintGenerator:
         final_bits = ''.join(['1' if v > 0 else '0' for v in vector])
         return int(final_bits, 2)
 
-    def _tokenize(self, code):
+    def _tokenize(self, code: str):
         n = 4  # n-gramas de 4 caracteres
+        if len(code) < n:
+            return [code]
         return [code[i:i+n] for i in range(len(code)-n+1)]
 
-    def _hash_token_to_bits(self, token, bits):
+    def _hash_token_to_bits(self, token: str, bits: int):
         combined_hash = b''
         i = 0
         while len(combined_hash) * 8 < bits:
@@ -93,10 +111,15 @@ class FingerprintGenerator:
         binary = ''.join(f'{byte:08b}' for byte in combined_hash)
         return binary[:bits]
 
-    def hamming_distance(self, hash1, hash2):
+    def hamming_distance(self, hash1: int, hash2: int) -> int:
+        """Calcula a Distância de Hamming absoluta entre dois inteiros."""
         return bin(hash1 ^ hash2).count("1")
 
-    def generate_and_compare(self, code_true, code_fake, project_name="proj"):
+    def normalized_hamming_distance(self, vec1: np.ndarray, vec2: np.ndarray) -> float:
+        """Calcula a Distância de Hamming normalizada (0.0 a 1.0) entre dois vetores binários."""
+        return float(np.mean(vec1 != vec2))
+
+    def generate_and_compare(self, code_true: str, code_fake: str, project_name: str = "proj"):
         print(f"\n=== Projeto {project_name} ===")
         for bits in self.hash_sizes:
             start = time.time()
@@ -112,7 +135,6 @@ class FingerprintGenerator:
             print(f"Distância Hamming: {distance}")
             print(f"Tempo de execução: {exec_time:.4f} segundos\n")
 
-            # Salvar em arquivo
             safe_name = project_name.replace("/", "_")
             output_path = os.path.join(self.output_dir, f"{safe_name}_fp_{bits}.txt")
             with open(output_path, "w", encoding="utf-8") as f:

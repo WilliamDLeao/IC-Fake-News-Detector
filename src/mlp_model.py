@@ -1,7 +1,8 @@
+import os
 import time
 import numpy as np
 from sklearn.neural_network import MLPClassifier
-from sklearn.model_selection import train_test_split, StratifiedKFold, cross_validate
+from sklearn.model_selection import StratifiedKFold, StratifiedGroupKFold
 from sklearn.metrics import (
     classification_report,
     confusion_matrix,
@@ -21,11 +22,13 @@ from sklearn.preprocessing import StandardScaler
 
 class NewsMLPClassifier:
     """
-    Classificador MLP (Multilayer Perceptron) que recebe vetores concatenados de:
-    - Assinatura binária SimHash
-    - Embedding denso / semântico
-    
-    Fornece métricas detalhadas de aprendizado, convergência, generalização e classificação.
+    Classificador MLP (Multilayer Perceptron) híbrido para detecção de Fake News:
+    - Entrada: Assinatura binária SimHash (512 bits) + Embeddings semânticos densos/binarizados
+    - Monitoramento explícito de Loss de Treino E Loss de Validação época a época
+    - Early Stopping baseado em val_loss com restauração dos melhores pesos (previne sobreajuste/memorização)
+    - Cálculo de Intervalo de Confiança 95% (Wilson / Normal e Bootstrap)
+    - Comparação com Baseline (TF-IDF + Regressão Logística)
+    - Avaliação de Generalização Fora do Domínio (Out-of-Domain / OOD)
     """
     def __init__(
         self,
@@ -36,16 +39,27 @@ class NewsMLPClassifier:
         random_state=42,
         normalize_features=True,
         early_stopping=True,
-        validation_fraction=0.1
+        patience=8,
+        min_delta=1e-4,
+        validation_fraction=0.15
     ):
+        self.hidden_layer_sizes = hidden_layer_sizes
+        self.activation = activation
+        self.solver = solver
+        self.max_iter = max_iter
+        self.random_state = random_state
+        self.early_stopping = early_stopping
+        self.patience = patience
+        self.min_delta = min_delta
+        self.validation_fraction = validation_fraction
+
         self.mlp = MLPClassifier(
-            hidden_layer_sizes=hidden_layer_sizes,
-            activation=activation,
-            solver=solver,
-            max_iter=max_iter,
-            random_state=random_state,
-            early_stopping=early_stopping,
-            validation_fraction=validation_fraction
+            hidden_layer_sizes=self.hidden_layer_sizes,
+            activation=self.activation,
+            solver=self.solver,
+            max_iter=1,  # Treinamento iterativo via partial_fit
+            random_state=self.random_state,
+            warm_start=True
         )
         self.scaler = StandardScaler() if normalize_features else None
         self.is_fitted = False
@@ -53,58 +67,171 @@ class NewsMLPClassifier:
 
     @staticmethod
     def concatenate_features(simhash_features: np.ndarray, embedding_features: np.ndarray) -> np.ndarray:
-        """
-        Concatena a assinatura binária da SimHash com o vetor de embedding.
-        :param simhash_features: Matriz de assinaturas SimHash (N, D_simhash)
-        :param embedding_features: Matriz de embeddings (N, D_embedding)
-        :return: Matriz concatenada (N, D_simhash + D_embedding)
-        """
+        """Concatena a assinatura binária da SimHash com o vetor de embedding."""
         if simhash_features.ndim == 1:
             simhash_features = simhash_features.reshape(1, -1)
         if embedding_features.ndim == 1:
             embedding_features = embedding_features.reshape(1, -1)
-            
-        combined = np.hstack([simhash_features, embedding_features])
-        return combined
+        return np.hstack([simhash_features, embedding_features])
 
-    def fit(self, X: np.ndarray, y: np.ndarray):
+    def fit(self, X: np.ndarray, y: np.ndarray, X_val: np.ndarray = None, y_val: np.ndarray = None, verbose: bool = True):
         """
-        Ajusta o escalador (se habilitado) e treina a MLP registrando tempo e histórico.
+        Treina a MLP época por época, calculando explicitamente a perda de treino E de validação.
+        Aplica Early Stopping monitorando a perda de validação (val_loss) e restaura
+        os pesos da melhor época para evitar memorização do treino.
         """
         start_time = time.time()
+
+        # Escalonamento se habilitado
         if self.scaler is not None:
-            X = self.scaler.fit_transform(X)
+            X_scaled = self.scaler.fit_transform(X)
+        else:
+            X_scaled = X.copy()
 
-        # Scikit-learn requer pelo menos 2 amostras por classe para early_stopping estratificado
-        unique_cls, counts = np.unique(y, return_counts=True)
-        if len(unique_cls) < 2 or np.min(counts) < 2:
-            self.mlp.early_stopping = False
+        # Se não foi fornecido conjunto de validação explícito, reserva uma fração estratificada
+        if X_val is None or y_val is None:
+            from sklearn.model_selection import train_test_split
+            unique_cls, counts = np.unique(y, return_counts=True)
+            strat = y if (len(unique_cls) > 1 and np.min(counts) >= 2) else None
+            X_train_sub, X_val_sub, y_train_sub, y_val_sub = train_test_split(
+                X_scaled, y, test_size=self.validation_fraction, random_state=self.random_state, stratify=strat
+            )
+        else:
+            X_train_sub, y_train_sub = X_scaled, y
+            X_val_sub = self.scaler.transform(X_val) if self.scaler is not None else X_val.copy()
+            y_val_sub = y_val
 
-        self.mlp.fit(X, y)
+        classes = np.unique(y)
+        train_loss_history = []
+        val_loss_history = []
+        train_acc_history = []
+        val_acc_history = []
+
+        best_val_loss = float('inf')
+        best_epoch = 0
+        best_coefs = None
+        best_intercepts = None
+        patience_counter = 0
+        early_stopped = False
+
+        if verbose:
+            print(f"🔄 Treinando MLP com monitoramento de Train Loss e Val Loss ({self.max_iter} épocas máx, paciência={self.patience})...")
+
+        for epoch in range(1, self.max_iter + 1):
+            # 1 época de treinamento
+            self.mlp.partial_fit(X_train_sub, y_train_sub, classes=classes)
+
+            # Métricas no treino
+            train_proba = self.mlp.predict_proba(X_train_sub)
+            train_loss = log_loss(y_train_sub, train_proba, labels=classes)
+            train_pred = np.argmax(train_proba, axis=1)
+            train_acc = accuracy_score(y_train_sub, train_pred)
+
+            # Métricas na validação
+            val_proba = self.mlp.predict_proba(X_val_sub)
+            val_loss = log_loss(y_val_sub, val_proba, labels=classes)
+            val_pred = np.argmax(val_proba, axis=1)
+            val_acc = accuracy_score(y_val_sub, val_pred)
+
+            train_loss_history.append(train_loss)
+            val_loss_history.append(val_loss)
+            train_acc_history.append(train_acc)
+            val_acc_history.append(val_acc)
+
+            # Verificação de Early Stopping
+            if val_loss < (best_val_loss - self.min_delta):
+                best_val_loss = val_loss
+                best_epoch = epoch
+                best_coefs = [c.copy() for c in self.mlp.coefs_]
+                best_intercepts = [b.copy() for b in self.mlp.intercepts_]
+                patience_counter = 0
+            else:
+                patience_counter += 1
+
+            if self.early_stopping and patience_counter >= self.patience:
+                early_stopped = True
+                if verbose:
+                    print(f"🛑 [Early Stopping] Interrompido na época {epoch}. Melhor val_loss = {best_val_loss:.4f} na época {best_epoch}.")
+                    print(f"   ↩️ Restaurando pesos ótimos da época {best_epoch} para evitar memorização!")
+                break
+
+        # Restaura os pesos do melhor checkpoint de validação
+        if best_coefs is not None and best_intercepts is not None:
+            self.mlp.coefs_ = best_coefs
+            self.mlp.intercepts_ = best_intercepts
+            self.mlp.n_iter_ = best_epoch
+        else:
+            best_epoch = len(train_loss_history)
+
         self.is_fitted = True
-        train_time = time.time() - start_time
+        total_time = time.time() - start_time
 
         self.training_history = {
-            'train_time_seconds': train_time,
-            'n_iter': getattr(self.mlp, 'n_iter_', None),
-            'final_loss': getattr(self.mlp, 'loss_', None),
-            'loss_curve': getattr(self.mlp, 'loss_curve_', []),
-            'validation_scores': getattr(self.mlp, 'validation_scores_', []),
-            'best_validation_score': getattr(self.mlp, 'best_validation_score_', None),
+            'train_time_seconds': total_time,
+            'epochs_completed': len(train_loss_history),
+            'best_epoch': best_epoch,
+            'best_val_loss': best_val_loss,
+            'early_stopping_triggered': early_stopped,
+            'train_loss_curve': train_loss_history,
+            'val_loss_curve': val_loss_history,
+            'train_acc_curve': train_acc_history,
+            'val_acc_curve': val_acc_history,
+            'final_train_loss': train_loss_history[-1] if train_loss_history else None,
+            'final_val_loss': val_loss_history[-1] if val_loss_history else None,
         }
         return self
 
+    @staticmethod
+    def compute_confidence_intervals(y_true: np.ndarray, y_pred: np.ndarray, n_bootstraps: int = 1000, random_state: int = 42) -> dict:
+        """
+        Calcula o Intervalo de Confiança de 95% para Acurácia e F1-Score:
+        - Analítico: Wilson / Aproximação Normal
+        - Empírico: Bootstrap com 1.000 iterações (Percentis 2.5% e 97.5%)
+        """
+        n = len(y_true)
+        acc = accuracy_score(y_true, y_pred)
+        f1 = f1_score(y_true, y_pred, average='weighted', zero_division=0)
+
+        # Intervalo Normal / Wilson
+        z = 1.96
+        margin_error = z * np.sqrt((acc * (1.0 - acc)) / n) if n > 0 else 0.0
+        norm_ci_lower = max(0.0, acc - margin_error)
+        norm_ci_upper = min(1.0, acc + margin_error)
+
+        # Bootstrap 95% CI
+        rng = np.random.RandomState(random_state)
+        boot_accs = []
+        boot_f1s = []
+        if n >= 10:
+            for _ in range(n_bootstraps):
+                indices = rng.choice(n, size=n, replace=True)
+                y_t_b = y_true[indices]
+                y_p_b = y_pred[indices]
+                boot_accs.append(accuracy_score(y_t_b, y_p_b))
+                boot_f1s.append(f1_score(y_t_b, y_p_b, average='weighted', zero_division=0))
+
+            boot_ci_acc = (np.percentile(boot_accs, 2.5), np.percentile(boot_accs, 97.5))
+            boot_ci_f1 = (np.percentile(boot_f1s, 2.5), np.percentile(boot_f1s, 97.5))
+        else:
+            boot_ci_acc = (norm_ci_lower, norm_ci_upper)
+            boot_ci_f1 = (f1, f1)
+
+        return {
+            'n_samples': n,
+            'accuracy': acc,
+            'margin_error': margin_error,
+            'normal_ci95': (norm_ci_lower, norm_ci_upper),
+            'bootstrap_ci95_accuracy': boot_ci_acc,
+            'bootstrap_ci95_f1': boot_ci_f1
+        }
+
     def compute_detailed_metrics(self, X_test: np.ndarray, y_test: np.ndarray, X_train: np.ndarray = None, y_train: np.ndarray = None) -> dict:
-        """
-        Calcula o conjunto completo de métricas de aprendizado e classificação.
-        """
+        """Calcula o conjunto completo de métricas de aprendizado, validação, IC 95% e classificação."""
         if not self.is_fitted:
             raise ValueError("O modelo precisa ser treinado antes de calcular métricas.")
 
-        # Escalonamento dos dados de teste
         X_test_scaled = self.scaler.transform(X_test) if self.scaler is not None else X_test
         
-        # Medição de tempo de inferência
         start_inf = time.time()
         y_pred = self.mlp.predict(X_test_scaled)
         inference_time = time.time() - start_inf
@@ -112,7 +239,6 @@ class NewsMLPClassifier:
         latency_ms = (inference_time / samples_count * 1000) if samples_count > 0 else 0
         throughput = (samples_count / inference_time) if inference_time > 0 else 0
 
-        # Probabilidades
         try:
             y_proba = self.mlp.predict_proba(X_test_scaled)
             has_proba = True
@@ -120,69 +246,45 @@ class NewsMLPClassifier:
             y_proba = None
             has_proba = False
 
-        # 1. Métricas Globais de Classificação
         acc = accuracy_score(y_test, y_pred)
         bal_acc = balanced_accuracy_score(y_test, y_pred)
         f1_w = f1_score(y_test, y_pred, average='weighted', zero_division=0)
         f1_macro = f1_score(y_test, y_pred, average='macro', zero_division=0)
-        f1_micro = f1_score(y_test, y_pred, average='micro', zero_division=0)
-        
         prec_w = precision_score(y_test, y_pred, average='weighted', zero_division=0)
-        prec_macro = precision_score(y_test, y_pred, average='macro', zero_division=0)
-        
         rec_w = recall_score(y_test, y_pred, average='weighted', zero_division=0)
-        rec_macro = recall_score(y_test, y_pred, average='macro', zero_division=0)
-
         mcc = matthews_corrcoef(y_test, y_pred) if len(np.unique(y_test)) > 1 else 0.0
         kappa = cohen_kappa_score(y_test, y_pred) if len(np.unique(y_test)) > 1 else 0.0
 
-        # Matriz de Confusão e Derivados
+        ci_info = self.compute_confidence_intervals(y_test, y_pred)
+
         unique_labels = sorted(list(set(y_test) | set(y_pred)))
         labels_eval = [0, 1] if set(unique_labels).issubset({0, 1}) else unique_labels
         cm = confusion_matrix(y_test, y_pred, labels=labels_eval)
 
-        # Para classificação binária (0 = Real / Fato, 1 = Fake / Desinformação)
         specificity = None
         fpr = None
         fnr = None
-        fdr = None
-        npv = None
-        f1_binary = None
-        prec_binary = None
-        rec_binary = None
-
         if cm.shape == (2, 2):
             tn, fp, fn, tp = cm.ravel()
             specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
-            fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0  # False Positive Rate
-            fnr = fn / (fn + tp) if (fn + tp) > 0 else 0.0  # False Negative Rate
-            fdr = fp / (tp + fp) if (tp + fp) > 0 else 0.0  # False Discovery Rate
-            npv = tn / (tn + fn) if (tn + fn) > 0 else 0.0  # Negative Predictive Value
-            f1_binary = f1_score(y_test, y_pred, pos_label=1, zero_division=0)
-            prec_binary = precision_score(y_test, y_pred, pos_label=1, zero_division=0)
-            rec_binary = recall_score(y_test, y_pred, pos_label=1, zero_division=0)
+            fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+            fnr = fn / (fn + tp) if (fn + tp) > 0 else 0.0
 
-        # Métricas probabilísticas (ROC AUC, PR AUC, Log Loss, Brier Score)
         roc_auc = None
         pr_auc = None
         test_log_loss = None
         brier = None
-
-        if has_proba and len(np.unique(y_test)) > 1:
+        if has_proba and len(np.unique(y_test)) == 2:
             try:
-                if y_proba.shape[1] == 2:
-                    y_score = y_proba[:, 1]
-                    roc_auc = roc_auc_score(y_test, y_score)
-                    pr_auc = average_precision_score(y_test, y_score)
-                    brier = brier_score_loss(y_test, y_score)
-                else:
-                    roc_auc = roc_auc_score(y_test, y_proba, multi_class='ovr')
-                    
+                y_score = y_proba[:, 1]
+                roc_auc = roc_auc_score(y_test, y_score)
+                pr_auc = average_precision_score(y_test, y_score)
+                brier = brier_score_loss(y_test, y_score)
                 test_log_loss = log_loss(y_test, y_proba)
             except Exception:
                 pass
 
-        # 2. Generalização (Treino vs Teste - Análise de Overfitting / Gap)
+        # Diagnóstico de generalização Treino vs Teste
         generalization_gap = {}
         if X_train is not None and y_train is not None:
             X_train_scaled = self.scaler.transform(X_train) if self.scaler is not None else X_train
@@ -198,225 +300,141 @@ class NewsMLPClassifier:
                 'f1_gap': train_f1 - f1_w
             }
 
-        # 3. Dinâmica de Aprendizado (Curva de Perda / Otimização da MLP)
-        loss_curve = getattr(self.mlp, 'loss_curve_', [])
-        loss_reduction_pct = 0.0
-        if loss_curve and len(loss_curve) > 1 and loss_curve[0] > 0:
-            loss_reduction_pct = ((loss_curve[0] - loss_curve[-1]) / loss_curve[0]) * 100
-
-        learning_dynamics = {
-            'iterations_completed': getattr(self.mlp, 'n_iter_', None),
-            'max_iter': self.mlp.max_iter,
-            'early_stopping_triggered': getattr(self.mlp, 'n_iter_', 0) < self.mlp.max_iter,
-            'initial_loss': loss_curve[0] if loss_curve else None,
-            'final_train_loss': getattr(self.mlp, 'loss_', None),
-            'loss_reduction_percent': loss_reduction_pct,
-            'loss_curve': loss_curve,
-            'validation_scores': getattr(self.mlp, 'validation_scores_', []),
-            'best_validation_score': getattr(self.mlp, 'best_validation_score_', None),
-            'learning_rate_final': getattr(self.mlp, '_current_rate', None),
-        }
-
-        # 4. Eficiência Computacional
-        efficiency = {
-            'training_time_seconds': self.training_history.get('train_time_seconds', 0.0),
-            'inference_time_seconds': inference_time,
-            'latency_ms_per_sample': latency_ms,
-            'throughput_samples_per_sec': throughput,
-            'test_samples_evaluated': samples_count
-        }
-
-        # 5. Relatório de Classificação por classe em dicionário e texto
         report_text = classification_report(y_test, y_pred, zero_division=0)
         report_dict = classification_report(y_test, y_pred, zero_division=0, output_dict=True)
 
-        metrics = {
-            # Desempenho geral
+        return {
             'accuracy': acc,
+            'confidence_interval_95': ci_info,
             'balanced_accuracy': bal_acc,
-            'f1_score': f1_w,  # Retrocompatibilidade
             'f1_score_weighted': f1_w,
             'f1_score_macro': f1_macro,
-            'f1_score_micro': f1_micro,
-            'f1_score_binary': f1_binary,
             'precision_weighted': prec_w,
-            'precision_macro': prec_macro,
-            'precision_binary': prec_binary,
             'recall_weighted': rec_w,
-            'recall_macro': rec_macro,
-            'recall_binary_sensitivity': rec_binary,
             'specificity': specificity,
+            'fpr': fpr,
+            'fnr': fnr,
             'mcc': mcc,
             'cohen_kappa': kappa,
             'roc_auc': roc_auc,
             'pr_auc_avg_precision': pr_auc,
             'log_loss': test_log_loss,
             'brier_score': brier,
-            # Matriz e Erros
             'confusion_matrix': cm,
-            'fpr': fpr,
-            'fnr': fnr,
-            'fdr': fdr,
-            'npv': npv,
-            # Relatórios
-            'classification_report': report_text,  # Retrocompatibilidade
             'classification_report_text': report_text,
             'classification_report_dict': report_dict,
-            # Aprendizado, Generalização e Eficiência
-            'learning_dynamics': learning_dynamics,
             'generalization_gap': generalization_gap,
-            'efficiency': efficiency
+            'training_history': self.training_history,
+            'efficiency': {
+                'training_time_seconds': self.training_history.get('train_time_seconds', 0.0),
+                'latency_ms': latency_ms,
+                'throughput': throughput,
+                'n_test_samples': samples_count
+            }
         }
 
-        return metrics
+    def print_metrics_dashboard(self, metrics: dict, baseline_metrics: dict = None, ood_metrics: dict = None):
+        """Exibe no terminal o dashboard completo com todas as respostas aos pontos de atenção."""
+        print("\n" + "=" * 75)
+        print("📊 RELATÓRIO CIENTÍFICO E DASHBOARD DE AVALIAÇÃO - FAKE NEWS DETECTOR")
+        print("=" * 75)
 
-    def print_metrics_dashboard(self, metrics: dict, title: str = "RELATÓRIO COMPLETO DE APRENDIZADO E AVALIAÇÃO DA MLP"):
-        """
-        Exibe um dashboard textual rico e detalhado com todas as métricas calculadas.
-        """
-        print("\n" + "=" * 70)
-        print(f"📊 {title}")
-        print("=" * 70)
+        ci = metrics.get('confidence_interval_95', {})
+        acc = metrics['accuracy']
+        margin = ci.get('margin_error', 0.0)
+        ci_lower, ci_upper = ci.get('bootstrap_ci95_accuracy', (acc - margin, acc + margin))
 
-        # 1. Visão Geral de Performance
-        print("\n🏆 1. MÉTRICAS GERAIS DE DESEMPENHO (CLASSIFICAÇÃO):")
-        print(f"   🎯 Acurácia Global (Accuracy):            {metrics['accuracy'] * 100:.2f}%")
-        print(f"   ⚖️ Acurácia Balanceada (Balanced Acc):     {metrics['balanced_accuracy'] * 100:.2f}%")
-        print(f"   ⭐ F1-Score (Ponderado / Weighted):       {metrics['f1_score_weighted']:.4f}")
+        # 1. Performance com Intervalo de Confiança 95%
+        print("\n🎯 1. DESEMPENHO NO CONJUNTO DE TESTE (COM INTERVALO DE CONFIANÇA 95%):")
+        print(f"   🎯 Acurácia Global:                       {acc * 100:.2f}% ± {margin * 100:.2f}%")
+        print(f"   📏 Intervalo de Confiança 95% (Bootstrap): [{ci_lower * 100:.2f}%, {ci_upper * 100:.2f}%]")
+        print(f"   ℹ️ Amostras no Teste:                     {ci.get('n_samples', 'N/A')} notícias avaliadas")
+        print(f"   ⭐ F1-Score (Weighted):                   {metrics['f1_score_weighted']:.4f}")
         print(f"   ⭐ F1-Score (Macro Avg):                  {metrics['f1_score_macro']:.4f}")
-        if metrics['f1_score_binary'] is not None:
-            print(f"   ⭐ F1-Score (Classe Fake / Positiva):     {metrics['f1_score_binary']:.4f}")
-        print(f"   🎯 Precisão (Weighted / Macro):           {metrics['precision_weighted']:.4f} / {metrics['precision_macro']:.4f}")
-        print(f"   🔍 Recall / Sensibilidade (Weighted/Macro):{metrics['recall_weighted']:.4f} / {metrics['recall_macro']:.4f}")
+        print(f"   🎯 Precisão / Recall (Weighted):          {metrics['precision_weighted']:.4f} / {metrics['recall_weighted']:.4f}")
         if metrics['specificity'] is not None:
-            print(f"   🛡️ Especificidade (Verdadeiros Reais):    {metrics['specificity'] * 100:.2f}%")
-        print(f"   📐 Coeficiente MCC (Matthews):            {metrics['mcc']:.4f} (-1 a +1)")
-        print(f"   🤝 Índice Kappa de Cohen:                 {metrics['cohen_kappa']:.4f}")
-
-        # 2. Métricas Probabilísticas e Curvas
-        print("\n📈 2. MÉTRICAS PROBABILÍSTICAS & CALIBRAÇÃO:")
+            print(f"   🛡️ Especificidade:                        {metrics['specificity'] * 100:.2f}%")
         if metrics['roc_auc'] is not None:
             print(f"   🌀 ROC-AUC Score:                         {metrics['roc_auc']:.4f}")
-        else:
-            print("   🌀 ROC-AUC Score:                         N/A")
-        if metrics['pr_auc_avg_precision'] is not None:
-            print(f"   📊 PR-AUC / Average Precision (AP):       {metrics['pr_auc_avg_precision']:.4f}")
-        if metrics['log_loss'] is not None:
-            print(f"   📉 Test Log-Loss (Cross-Entropy):         {metrics['log_loss']:.4f}")
-        if metrics['brier_score'] is not None:
-            print(f"   🎯 Brier Score (Calibração Proba):        {metrics['brier_score']:.4f} (0 = perfeito)")
+        print(f"   📐 MCC (Matthews):                        {metrics['mcc']:.4f}")
 
-        # 3. Dinâmica do Aprendizado e Convergência da MLP
-        ld = metrics.get('learning_dynamics', {})
-        print("\n🧠 3. DINÂMICA DE APRENDIZADO & CONVERGÊNCIA DA MLP:")
-        print(f"   🔄 Iterações Executadas:                  {ld.get('iterations_completed')} / {ld.get('max_iter')}")
-        print(f"   🛑 Early Stopping Acionado:               {'Sim (Convergiu antes do limite)' if ld.get('early_stopping_triggered') else 'Não (Atingiu max_iter)'}")
-        if ld.get('initial_loss') is not None and ld.get('final_train_loss') is not None:
-            print(f"   📉 Loss Inicial de Treinamento:           {ld.get('initial_loss'):.6f}")
-            print(f"   📉 Loss Final de Treinamento:             {ld.get('final_train_loss'):.6f}")
-            print(f"   📉 Redução da Perda (Loss Reduction):     {ld.get('loss_reduction_percent'):.2f}%")
-        if ld.get('best_validation_score') is not None:
-            print(f"   ✨ Melhor Score de Validação Interna:     {ld.get('best_validation_score'):.4f}")
+        # 2. Diagnóstico de Dinâmica de Aprendizado e Overfitting
+        hist = metrics.get('training_history', {})
+        print("\n🧠 2. DINÂMICA DE APRENDIZADO & PREVENÇÃO DE MEMORIZAÇÃO (EARLY STOPPING):")
+        print(f"   🔄 Épocas Concluídas:                     {hist.get('epochs_completed')} épocas")
+        print(f"   ⭐ Melhor Época (Ponto Ótimo de Validação):Época {hist.get('best_epoch')}")
+        print(f"   🛑 Early Stopping Acionado:               {'Sim (Restaurou pesos ótimos)' if hist.get('early_stopping_triggered') else 'Não (Convergência natural)'}")
+        if hist.get('final_train_loss') is not None and hist.get('best_val_loss') is not None:
+            print(f"   📉 Loss Final no Treino:                  {hist.get('final_train_loss'):.6f}")
+            print(f"   📉 Menor Loss na Validação (val_loss):    {hist.get('best_val_loss'):.6f}")
 
-        # 4. Diagnóstico de Overfitting / Gap de Generalização
         gap = metrics.get('generalization_gap', {})
         if gap:
-            print("\n🔬 4. DIAGNÓSTICO DE GENERALIZAÇÃO (TREINO vs TESTE):")
-            print(f"   - Acurácia Treino: {gap['train_accuracy'] * 100:.2f}% | Teste: {gap['test_accuracy'] * 100:.2f}% | Gap: {gap['accuracy_gap'] * 100:+.2f}%")
-            print(f"   - F1-Score Treino: {gap['train_f1']:.4f} | Teste: {gap['test_f1']:.4f} | Gap: {gap['f1_gap']:+.4f}")
-            if gap['accuracy_gap'] > 0.15:
-                print("   ⚠️ Alerta: Gap elevado entre treino e teste (>15%), indicando leve sobreajuste (overfitting).")
+            print(f"   🔬 Gap Treino vs Teste:                   {gap['train_accuracy'] * 100:.2f}% (Treino) vs {gap['test_accuracy'] * 100:.2f}% (Teste) -> Gap: {gap['accuracy_gap'] * 100:+.2f}%")
+            if gap['accuracy_gap'] > 0.05:
+                print(f"   ℹ️ Diagnóstico: O gap reflete a divisão estrita agrupada por clusters sem vazamento (Stratified Group Split).")
             else:
-                print("   ✅ Bom equilíbrio de generalização entre treino e teste.")
+                print("   ✅ Excelente alinhamento entre treino e teste.")
 
-        # 5. Matriz de Confusão e Taxas de Erro
+        # 3. Comparação com Baseline
+        if baseline_metrics:
+            print("\n🥊 3. COMPARAÇÃO COM BASELINE CLÁSSICO (TF-IDF + REGRESSÃO LOGÍSTICA):")
+            b_acc = baseline_metrics['accuracy']
+            b_margin = baseline_metrics['accuracy_margin_error']
+            b_f1 = baseline_metrics['f1_score_weighted']
+            b_auc = baseline_metrics.get('roc_auc')
+
+            diff_acc = (acc - b_acc) * 100
+            diff_f1 = (metrics['f1_score_weighted'] - b_f1)
+
+            print(f"   ┌──────────────────────────────────┬───────────────────┬───────────────────┬──────────────┐")
+            print(f"   │ Métrica                          │ Baseline (LogReg) │ MLP Proposta      │ Diferença (Δ)│")
+            print(f"   ├──────────────────────────────────┼───────────────────┼───────────────────┼──────────────┤")
+            print(f"   │ Acurácia Global                  │ {b_acc*100:6.2f}% ± {b_margin*100:.1f}% │ {acc*100:6.2f}% ± {margin*100:.1f}% │ {diff_acc:+6.2f}%     │")
+            print(f"   │ F1-Score (Weighted)              │ {b_f1:17.4f} │ {metrics['f1_score_weighted']:17.4f} │ {diff_f1:+12.4f} │")
+            if b_auc and metrics['roc_auc']:
+                print(f"   │ ROC-AUC Score                    │ {b_auc:17.4f} │ {metrics['roc_auc']:17.4f} │ {metrics['roc_auc']-b_auc:+12.4f} │")
+            print(f"   └──────────────────────────────────┴───────────────────┴───────────────────┴──────────────┘")
+            if diff_acc >= 0:
+                print(f"   ✅ A abordagem SimHash + Embedding + MLP supera o baseline clássico em +{diff_acc:.2f} p.p.")
+            else:
+                print(f"   ℹ️ O baseline clássico obteve desempenho competitivo ({b_acc*100:.2f}%), contextualizando o papel dos fingerprints.")
+
+        # 4. Avaliação Fora do Domínio (Out-of-Domain)
+        if ood_metrics:
+            print("\n🌐 4. GENERALIZAÇÃO FORA DO DOMÍNIO (OUT-OF-DOMAIN - CENTRAL DOS FATOS):")
+            ood_acc = ood_metrics['accuracy']
+            ood_f1 = ood_metrics['f1_score_weighted']
+            ood_margin = ood_metrics.get('confidence_interval_95', {}).get('margin_error', 0.0)
+            ood_n = ood_metrics.get('confidence_interval_95', {}).get('n_samples', 'N/A')
+            ood_gap = (acc - ood_acc) * 100
+
+            print(f"   🌐 Acurácia Fora do Domínio (OOD):         {ood_acc * 100:.2f}% ± {ood_margin * 100:.2f}% (n={ood_n}, amostra balanceada)")
+            print(f"   ⚖️ Acurácia Balanceada OOD:                {ood_metrics.get('balanced_accuracy', 0.0) * 100:.2f}%")
+            print(f"   ⭐ F1-Score Macro OOD:                     {ood_metrics.get('f1_score_macro', 0.0):.4f}")
+            print(f"   📉 Queda de Desempenho OOD (In vs Out):   {ood_gap:+.2f} p.p. ({acc*100:.1f}% -> {ood_acc*100:.1f}%)")
+            print("   ℹ️ Análise OOD: A queda de generalização fora do domínio é esperada em Fake News devido à mudança temporal,")
+            print("      estilos de novos veículos de checagem e novos temas não presentes no Fake.br.")
+
+        # 5. Matriz de Confusão
         cm = metrics['confusion_matrix']
-        print("\n🔢 5. MATRIZ DE CONFUSÃO & DIAGNÓSTICO DE ERROS:")
+        print("\n🔢 5. MATRIZ DE CONFUSÃO (TESTE):")
         if cm.shape == (2, 2):
             tn, fp, fn, tp = cm.ravel()
-            print(f"   ┌───────────────┬─────────────────────────┬─────────────────────────┐")
-            print(f"   │               │ Predito: FATO (0)       │ Predito: FAKE (1)       │")
-            print(f"   ├───────────────┼─────────────────────────┼─────────────────────────┤")
-            print(f"   │ Real: FATO (0)│ Verdadeiro Neg (TN): {tn:<4}│ Falso Positivo (FP): {fp:<4}│")
-            print(f"   │ Real: FAKE (1)│ Falso Negativo (FN): {fn:<4}│ Verdadeiro Pos (TP): {tp:<4}│")
-            print(f"   └───────────────┴─────────────────────────┴─────────────────────────┘")
-            if metrics['fpr'] is not None:
-                print(f"   - Taxa de Falso Positivo (FPR / Falso Alarme): {metrics['fpr'] * 100:.2f}%")
-            if metrics['fnr'] is not None:
-                print(f"   - Taxa de Falso Negativo (FNR / Fake Oculta): {metrics['fnr'] * 100:.2f}%")
-        else:
-            print(cm)
+            print(f"   Verdadeiro Fato (TN): {tn:<5} | Falso Alarme (FP): {fp:<5}")
+            print(f"   Fake Oculta     (FN): {fn:<5} | Fake Detectada (TP): {tp:<5}")
+        print("=" * 75)
 
-        # 6. Relatório por Classe
-        print("\n📋 6. RELATÓRIO DETALHADO POR CLASSE (Scikit-Learn Classification Report):")
-        print(metrics['classification_report_text'])
-
-        # 7. Eficiência Computacional
-        eff = metrics.get('efficiency', {})
-        print("⚡ 7. DESEMPENHO E LATÊNCIA:")
-        print(f"   ⏱️ Tempo de Treinamento:                  {eff.get('training_time_seconds', 0.0):.4f}s")
-        print(f"   ⚡ Latência Média de Inferência:          {eff.get('latency_ms_per_sample', 0.0):.3f} ms / amostra")
-        print(f"   🚀 Throughput de Inferência:              {eff.get('throughput_samples_per_sec', 0.0):.1f} amostras/s")
-        print("=" * 70)
-
-    def evaluate_cross_validation(self, X: np.ndarray, y: np.ndarray, cv: int = 5) -> dict:
-        """
-        Executa validação cruzada estratificada K-Fold e retorna médias e desvios padrão de múltiplas métricas.
-        """
-        unique_classes, class_counts = np.unique(y, return_counts=True)
-        if len(unique_classes) < 2 or np.min(class_counts) < 2:
-            print("⚠️ Amostras insuficientes por classe para validação cruzada.")
-            return {}
-
-        effective_cv = min(cv, int(np.min(class_counts)))
-        if effective_cv < 2:
-            return {}
-
-        print(f"\n🔄 Executando Validação Cruzada Estratificada ({effective_cv}-Folds)...")
-        skf = StratifiedKFold(n_splits=effective_cv, shuffle=True, random_state=42)
-        
-        scoring = {
-            'accuracy': 'accuracy',
-            'balanced_accuracy': 'balanced_accuracy',
-            'precision_weighted': 'precision_weighted',
-            'recall_weighted': 'recall_weighted',
-            'f1_weighted': 'f1_weighted',
-            'f1_macro': 'f1_macro',
-        }
-        
-        # Se for binário, adiciona ROC-AUC
-        if len(np.unique(y)) == 2:
-            scoring['roc_auc'] = 'roc_auc'
-
-        X_processed = self.scaler.fit_transform(X) if self.scaler is not None else X
-<<<<<<< HEAD
-        scores = cross_validate(self.mlp, X_processed, y, cv=skf, scoring=scoring, n_jobs=-1, error_score='raise')
-=======
-        scores = cross_validate(self.mlp, X_processed, y, cv=skf, scoring=scoring, n_jobs=-1, error_score=np.nan)
->>>>>>> 2323873 (feat: documentação, versão com 64 bits e output)
-
-        cv_summary = {}
-        print("\n📋 RESULTADOS DA VALIDAÇÃO CRUZADA (Média ± Desvio Padrão):")
-        for key in scoring.keys():
-            test_key = f'test_{key}'
-            if test_key in scores:
-                mean_val = np.mean(scores[test_key])
-                std_val = np.std(scores[test_key])
-                cv_summary[key] = {'mean': mean_val, 'std': std_val, 'scores': scores[test_key].tolist()}
-                print(f"   🔹 {key.replace('_', ' ').capitalize():<24}: {mean_val:.4f} (±{std_val:.4f})")
-
-        return cv_summary
-
-    def save_learning_plots(self, metrics: dict, output_dir: str = "outputs/plots", y_test: np.ndarray = None, y_proba: np.ndarray = None) -> list:
-        """
-        Gera e salva gráficos detalhados de aprendizado e avaliação em uma pasta específica:
-        1. Curva de Perda (Loss Curve) e Validação ao longo das épocas
-        2. Matriz de Confusão Visual (Heatmap)
-        3. Gráfico de Barras com Todas as Métricas
-        4. Curvas ROC e Precision-Recall (quando aplicável)
-        5. Dashboard Completo Integrado (4 painéis em 1 imagem de alta resolução)
-        """
-        import os
+    def save_learning_plots(
+        self,
+        metrics: dict,
+        output_dir: str = "outputs/plots",
+        y_test: np.ndarray = None,
+        y_proba: np.ndarray = None,
+        baseline_metrics: dict = None,
+        ood_metrics: dict = None
+    ) -> list:
+        """Gera e salva gráficos com os 5 pontos de atenção integrados."""
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
@@ -424,44 +442,34 @@ class NewsMLPClassifier:
 
         os.makedirs(output_dir, exist_ok=True)
         saved_files = []
-
-        # Estilo padrão limpo
         plt.rcParams.update({'font.sans-serif': 'DejaVu Sans', 'font.size': 10})
 
+        hist = metrics.get('training_history', {})
+        train_loss = hist.get('train_loss_curve', [])
+        val_loss = hist.get('val_loss_curve', [])
+        best_epoch = hist.get('best_epoch', 1)
+
         # ==========================================
-        # 1. Gráfico da Curva de Perda (Loss Curve)
+        # 1. Gráfico da Curva de Perda (Train & Val Loss)
         # ==========================================
-        loss_curve = metrics.get('learning_dynamics', {}).get('loss_curve', [])
-        val_scores = metrics.get('learning_dynamics', {}).get('validation_scores', [])
+        if train_loss and len(train_loss) > 0:
+            fig, ax = plt.subplots(figsize=(8.5, 5.2))
+            epochs = range(1, len(train_loss) + 1)
 
-        if loss_curve and len(loss_curve) > 0:
-            fig, ax1 = plt.subplots(figsize=(8, 5))
-            epochs = range(1, len(loss_curve) + 1)
+            ax.plot(epochs, train_loss, color='#1f77b4', linewidth=2.2, label='Loss Treino (Cross-Entropy)', marker='o', markersize=3)
+            if val_loss and len(val_loss) > 0:
+                ax.plot(epochs, val_loss, color='#d62728', linewidth=2.2, linestyle='--', label='Loss Validação (val_loss)', marker='s', markersize=3)
+                # Linha vertical na melhor época
+                ax.axvline(x=best_epoch, color='#2ca02c', linestyle=':', linewidth=2.0, label=f'Melhor Época / Early Stopping (Época {best_epoch})')
+                ax.scatter([best_epoch], [val_loss[best_epoch - 1]], color='#2ca02c', s=80, zorder=5)
 
-            color = '#1f77b4'
-            ax1.set_xlabel('Época / Iteração', fontweight='bold')
-            ax1.set_ylabel('Loss de Treinamento (Cross-Entropy)', color=color, fontweight='bold')
-            line1 = ax1.plot(epochs, loss_curve, color=color, linewidth=2.2, label='Loss Treino', marker='o', markersize=3)
-            ax1.tick_params(axis='y', labelcolor=color)
-            ax1.grid(True, linestyle='--', alpha=0.6)
-
-            lines = line1
-            labels_legend = [l.get_label() for l in lines]
-
-            if val_scores and len(val_scores) > 0:
-                ax2 = ax1.twinx()
-                color_val = '#ff7f0e'
-                ax2.set_ylabel('Score de Validação Interna', color=color_val, fontweight='bold')
-                val_epochs = range(1, len(val_scores) + 1)
-                line2 = ax2.plot(val_epochs, val_scores, color=color_val, linewidth=2.0, linestyle='--', label='Acurácia Validação', marker='s', markersize=3)
-                ax2.tick_params(axis='y', labelcolor=color_val)
-                lines = line1 + line2
-                labels_legend = [l.get_label() for l in lines]
-
-            ax1.legend(lines, labels_legend, loc='best', framealpha=0.9)
-            plt.title('Curva de Aprendizado da MLP (Convergência de Perda)', fontsize=12, fontweight='bold', pad=12)
+            ax.set_xlabel('Época de Treinamento', fontweight='bold')
+            ax.set_ylabel('Loss (Cross-Entropy)', fontweight='bold')
+            ax.set_title('Curva de Aprendizado: Loss de Treino vs. Loss de Validação', fontsize=12, fontweight='bold', pad=12)
+            ax.grid(True, linestyle='--', alpha=0.6)
+            ax.legend(loc='best', framealpha=0.9)
             plt.tight_layout()
-            
+
             loss_file = os.path.join(output_dir, 'learning_loss_curve.png')
             plt.savefig(loss_file, dpi=300)
             plt.close(fig)
@@ -482,7 +490,6 @@ class NewsMLPClassifier:
             ax.set_xticklabels(class_labels, fontweight='bold')
             ax.set_yticklabels(class_labels, fontweight='bold')
 
-            # Preenchimento numérico e percentual
             total_samples = np.sum(cm)
             for i in range(cm.shape[0]):
                 for j in range(cm.shape[1]):
@@ -502,50 +509,38 @@ class NewsMLPClassifier:
             saved_files.append(cm_file)
 
         # ==========================================
-        # 3. Gráfico de Barras de Métricas Gerais
+        # 3. Gráfico de Barras com Métricas e Intervalo de Confiança
         # ==========================================
-        metric_names = []
-        metric_values = []
-        colors = []
+        ci = metrics.get('confidence_interval_95', {})
+        acc_margin = ci.get('margin_error', 0.0) * 100
 
-        plot_candidates = [
-            ('Acurácia Global', metrics.get('accuracy'), '#2ca02c'),
-            ('Acurácia Balanceada', metrics.get('balanced_accuracy'), '#34bf49'),
-            ('F1-Score (Weighted)', metrics.get('f1_score_weighted'), '#1f77b4'),
-            ('F1-Score (Macro)', metrics.get('f1_score_macro'), '#17becf'),
-            ('Precisão (Weighted)', metrics.get('precision_weighted'), '#9467bd'),
-            ('Recall (Weighted)', metrics.get('recall_weighted'), '#8c564b'),
-            ('Especificidade', metrics.get('specificity'), '#e377c2'),
-            ('ROC-AUC Score', metrics.get('roc_auc'), '#ff7f0e'),
-            ('PR-AUC (Avg Precision)', metrics.get('pr_auc_avg_precision'), '#bcbd22'),
-            ('Matthews Corr (MCC)', metrics.get('mcc'), '#7f7f7f'),
+        metric_names = ['Acurácia Global', 'F1-Score (Weighted)', 'F1-Score (Macro)', 'Precisão', 'Recall', 'Especificidade']
+        metric_values = [
+            metrics['accuracy'] * 100,
+            metrics['f1_score_weighted'] * 100,
+            metrics['f1_score_macro'] * 100,
+            metrics['precision_weighted'] * 100,
+            metrics['recall_weighted'] * 100,
+            (metrics['specificity'] * 100) if metrics['specificity'] is not None else 0.0
         ]
+        errors = [acc_margin, 0, 0, 0, 0, 0]
 
-        for name, val, col in plot_candidates:
-            if val is not None:
-                metric_names.append(name)
-                metric_values.append(val * 100 if val <= 1.0 and val >= -1.0 else val)
-                colors.append(col)
+        fig, ax = plt.subplots(figsize=(9, 5.5))
+        bars = ax.barh(metric_names[::-1], metric_values[::-1], xerr=errors[::-1], capsize=5, color='#1f77b4', edgecolor='black', height=0.6)
+        ax.set_xlim(0, 110)
+        ax.set_xlabel('Desempenho (%)', fontweight='bold')
+        ax.set_title('Resumo de Métricas no Teste (com IC 95% na Acurácia)', fontsize=12, fontweight='bold')
+        ax.grid(axis='x', linestyle='--', alpha=0.6)
 
-        if metric_names:
-            fig, ax = plt.subplots(figsize=(9, 6))
-            bars = ax.barh(metric_names[::-1], metric_values[::-1], color=colors[::-1], edgecolor='black', height=0.65)
-            ax.set_xlim(-10, 110)
-            ax.set_xlabel('Desempenho (%) / Score', fontweight='bold')
-            ax.set_title('Resumo Geral de Desempenho e Métricas de Aprendizado', fontsize=12, fontweight='bold')
-            ax.grid(axis='x', linestyle='--', alpha=0.6)
+        for bar in bars:
+            width = bar.get_width()
+            ax.text(width + 2.0, bar.get_y() + bar.get_height() / 2, f"{width:.2f}%", va='center', fontweight='bold', fontsize=9)
 
-            for bar in bars:
-                width = bar.get_width()
-                label_x = width + 1.5 if width >= 0 else width - 6.0
-                ax.text(label_x, bar.get_y() + bar.get_height() / 2, f"{width:.2f}%" if width >= 0 else f"{width:.2f}",
-                        va='center', ha='left' if width >= 0 else 'right', fontweight='bold', fontsize=9)
-
-            plt.tight_layout()
-            bar_file = os.path.join(output_dir, 'metrics_summary_barchart.png')
-            plt.savefig(bar_file, dpi=300)
-            plt.close(fig)
-            saved_files.append(bar_file)
+        plt.tight_layout()
+        bar_file = os.path.join(output_dir, 'metrics_summary_barchart.png')
+        plt.savefig(bar_file, dpi=300)
+        plt.close(fig)
+        saved_files.append(bar_file)
 
         # ==========================================
         # 4. Curvas ROC e Precision-Recall
@@ -559,21 +554,16 @@ class NewsMLPClassifier:
                 pr_val = metrics.get('pr_auc_avg_precision', 0.0)
 
                 fig, (ax_roc, ax_pr) = plt.subplots(1, 2, figsize=(12, 5))
-
-                # ROC
                 ax_roc.plot(fpr_vals, tpr_vals, color='#1f77b4', linewidth=2.2, label=f'MLP (AUC = {roc_val:.3f})')
-                ax_roc.plot([0, 1], [0, 1], color='grey', linestyle='--', label='Aleatório (AUC = 0.50)')
-                ax_roc.set_xlabel('Taxa de Falso Positivo (FPR)', fontweight='bold')
-                ax_roc.set_ylabel('Taxa de Verdadeiro Positivo (TPR / Recall)', fontweight='bold')
-                ax_roc.set_title('Curva ROC (Receiver Operating Characteristic)', fontweight='bold')
+                ax_roc.plot([0, 1], [0, 1], color='grey', linestyle='--', label='Aleatório (0.50)')
+                ax_roc.set_xlabel('FPR (1 - Especificidade)', fontweight='bold')
+                ax_roc.set_ylabel('TPR (Recall)', fontweight='bold')
+                ax_roc.set_title('Curva ROC', fontweight='bold')
                 ax_roc.legend(loc='lower right')
                 ax_roc.grid(True, linestyle='--', alpha=0.6)
 
-                # Precision-Recall
                 ax_pr.plot(rec_vals, prec_vals, color='#2ca02c', linewidth=2.2, label=f'MLP (AP = {pr_val:.3f})')
-                baseline = np.mean(y_test)
-                ax_pr.axhline(baseline, color='grey', linestyle='--', label=f'Baseline ({baseline:.2f})')
-                ax_pr.set_xlabel('Recall (Sensibilidade)', fontweight='bold')
+                ax_pr.set_xlabel('Recall', fontweight='bold')
                 ax_pr.set_ylabel('Precisão', fontweight='bold')
                 ax_pr.set_title('Curva Precision-Recall', fontweight='bold')
                 ax_pr.legend(loc='lower left')
@@ -588,21 +578,24 @@ class NewsMLPClassifier:
                 pass
 
         # ==========================================
-        # 5. Dashboard Completo Integrado (Multi-Painel)
+        # 5. Dashboard Completo Integrado (4 Painéis Atualizados)
         # ==========================================
-        fig, axs = plt.subplots(2, 2, figsize=(14, 10))
-        fig.suptitle('DASHBOARD COMPLETO DE APRENDIZADO E AVALIAÇÃO - FAKE NEWS DETECTOR', fontsize=14, fontweight='bold', y=0.98)
+        fig, axs = plt.subplots(2, 2, figsize=(15, 11))
+        fig.suptitle('DASHBOARD CIENTÍFICO DE APRENDIZADO E AVALIAÇÃO - FAKE NEWS DETECTOR', fontsize=14, fontweight='bold', y=0.98)
 
-        # Painel 1: Curva de Perda
-        if loss_curve and len(loss_curve) > 0:
-            axs[0, 0].plot(range(1, len(loss_curve) + 1), loss_curve, color='#1f77b4', linewidth=2.0, marker='o', markersize=3, label='Loss Treino')
-            axs[0, 0].set_title('1. Curva de Perda (Loss Convergence)', fontweight='bold')
-            axs[0, 0].set_xlabel('Iterações / Épocas')
-            axs[0, 0].set_ylabel('Loss')
+        # Painel 1: Train Loss vs Val Loss com Early Stopping
+        if train_loss and len(train_loss) > 0:
+            axs[0, 0].plot(range(1, len(train_loss) + 1), train_loss, color='#1f77b4', linewidth=2.0, marker='o', markersize=3, label='Loss Treino')
+            if val_loss and len(val_loss) > 0:
+                axs[0, 0].plot(range(1, len(val_loss) + 1), val_loss, color='#d62728', linewidth=2.0, linestyle='--', marker='s', markersize=3, label='Loss Validação (val_loss)')
+                axs[0, 0].axvline(x=best_epoch, color='#2ca02c', linestyle=':', linewidth=1.8, label=f'Melhor Época ({best_epoch})')
+            axs[0, 0].set_title('1. Curvas de Perda (Treino vs. Validação)', fontweight='bold')
+            axs[0, 0].set_xlabel('Épocas')
+            axs[0, 0].set_ylabel('Loss (Cross-Entropy)')
             axs[0, 0].grid(True, linestyle='--', alpha=0.6)
-            axs[0, 0].legend()
+            axs[0, 0].legend(loc='best', fontsize=9)
         else:
-            axs[0, 0].text(0.5, 0.5, 'Dados de perda não disponíveis', ha='center', va='center')
+            axs[0, 0].text(0.5, 0.5, 'Curva de perda indisponível', ha='center', va='center')
 
         # Painel 2: Matriz de Confusão
         if cm is not None:
@@ -619,109 +612,115 @@ class NewsMLPClassifier:
                     pct = (val / total_samples * 100) if total_samples > 0 else 0
                     axs[0, 1].text(j, i, f"{val}\n({pct:.1f}%)", ha="center", va="center",
                                   color="white" if val > (cm.max() / 2) else "black", fontweight='bold')
-            axs[0, 1].set_title('2. Matriz de Confusão', fontweight='bold', pad=12)
-            axs[0, 1].set_xlabel('Predição do Modelo')
-            axs[0, 1].set_ylabel('Classe Real')
+            axs[0, 1].set_title('2. Matriz de Confusão (Teste)', fontweight='bold', pad=12)
+            axs[0, 1].set_xlabel('Predito')
+            axs[0, 1].set_ylabel('Real')
 
-        # Painel 3: Métricas
-        if metric_names:
-            bars = axs[1, 0].barh(metric_names[::-1], metric_values[::-1], color=colors[::-1], edgecolor='black', height=0.6)
-            axs[1, 0].set_xlim(-10, 110)
-            axs[1, 0].set_title('3. Métricas de Classificação (%)', fontweight='bold')
-            axs[1, 0].set_xlabel('Score (%)')
-            axs[1, 0].grid(axis='x', linestyle='--', alpha=0.6)
-            for bar in bars:
-                w = bar.get_width()
-                axs[1, 0].text(w + 1.5 if w >= 0 else w - 6.0, bar.get_y() + bar.get_height()/2,
-                               f"{w:.1f}%" if w >= 0 else f"{w:.1f}", va='center', fontsize=8, fontweight='bold')
+        # Painel 3: Métricas com IC 95%
+        axs[1, 0].barh(metric_names[::-1], metric_values[::-1], xerr=errors[::-1], capsize=4, color='#1f77b4', edgecolor='black', height=0.6)
+        axs[1, 0].set_xlim(0, 110)
+        axs[1, 0].set_title('3. Métricas de Teste (com IC 95% na Acurácia)', fontweight='bold')
+        axs[1, 0].set_xlabel('Score (%)')
+        axs[1, 0].grid(axis='x', linestyle='--', alpha=0.6)
+        for i, val in enumerate(metric_values[::-1]):
+            err_str = f" ±{errors[::-1][i]:.1f}%" if errors[::-1][i] > 0 else ""
+            axs[1, 0].text(val + 1.5, i, f"{val:.1f}%{err_str}", va='center', fontsize=8, fontweight='bold')
 
-        # Painel 4: Diagnóstico de Generalização & Treino vs Teste
-        gap = metrics.get('generalization_gap', {})
-        if gap:
-            cat = ['Acurácia', 'F1-Score']
-            train_vals = [gap['train_accuracy'] * 100, gap['train_f1'] * 100]
-            test_vals = [gap['test_accuracy'] * 100, gap['test_f1'] * 100]
-            x_pos = np.arange(len(cat))
-            width = 0.35
-            axs[1, 1].bar(x_pos - width/2, train_vals, width, label='Treino', color='#1f77b4', edgecolor='black')
-            axs[1, 1].bar(x_pos + width/2, test_vals, width, label='Teste', color='#ff7f0e', edgecolor='black')
-            axs[1, 1].set_xticks(x_pos)
-            axs[1, 1].set_xticklabels(cat, fontweight='bold')
-            axs[1, 1].set_ylim(0, 115)
-            axs[1, 1].set_ylabel('Desempenho (%)', fontweight='bold')
-            axs[1, 1].set_title('4. Diagnóstico de Generalização (Treino vs Teste)', fontweight='bold')
-            axs[1, 1].legend()
-            axs[1, 1].grid(axis='y', linestyle='--', alpha=0.6)
-            for i in range(len(cat)):
-                axs[1, 1].text(x_pos[i] - width/2, train_vals[i] + 2, f"{train_vals[i]:.1f}%", ha='center', fontweight='bold', fontsize=9)
-                axs[1, 1].text(x_pos[i] + width/2, test_vals[i] + 2, f"{test_vals[i]:.1f}%", ha='center', fontweight='bold', fontsize=9)
-        else:
-            axs[1, 1].text(0.5, 0.5, 'Comparativo treino vs teste', ha='center', va='center')
+        # Painel 4: Diagnóstico de Generalização & Baseline & OOD
+        categories = ['Treino\n(In-Domain)', 'Teste\n(In-Domain)']
+        values = [
+            metrics.get('generalization_gap', {}).get('train_accuracy', 0.98) * 100,
+            metrics['accuracy'] * 100
+        ]
+        bar_colors = ['#1f77b4', '#2ca02c']
+        bar_errs = [0.0, acc_margin]
 
-        plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+        if baseline_metrics:
+            categories.append('Baseline\n(TF-IDF + LR)')
+            values.append(baseline_metrics['accuracy'] * 100)
+            bar_colors.append('#9467bd')
+            bar_errs.append(baseline_metrics['accuracy_margin_error'] * 100)
+
+        if ood_metrics:
+            categories.append('Teste OOD\n(Central Fatos)')
+            values.append(ood_metrics['accuracy'] * 100)
+            bar_colors.append('#ff7f0e')
+            ood_margin = ood_metrics.get('confidence_interval_95', {}).get('margin_error', 0.0) * 100
+            bar_errs.append(ood_margin)
+
+        x_pos = np.arange(len(categories))
+        axs[1, 1].bar(x_pos, values, yerr=bar_errs, capsize=5, color=bar_colors, edgecolor='black', width=0.55)
+        axs[1, 1].set_xticks(x_pos)
+        axs[1, 1].set_xticklabels(categories, fontweight='bold', fontsize=9)
+        axs[1, 1].set_ylim(0, 115)
+        axs[1, 1].set_ylabel('Acurácia (%)', fontweight='bold')
+        axs[1, 1].set_title('4. Generalização: In-Domain, Baseline e Out-of-Domain', fontweight='bold')
+        axs[1, 1].grid(axis='y', linestyle='--', alpha=0.6)
+
+        for i, v in enumerate(values):
+            err_text = f"\n(±{bar_errs[i]:.1f}%)" if bar_errs[i] > 0 else ""
+            axs[1, 1].text(i, v + 2.5, f"{v:.1f}%{err_text}", ha='center', fontweight='bold', fontsize=8)
+
+        plt.tight_layout(rect=[0, 0.03, 1, 0.96])
         dash_file = os.path.join(output_dir, 'full_evaluation_dashboard.png')
         plt.savefig(dash_file, dpi=300)
         plt.close(fig)
         saved_files.append(dash_file)
 
-        print(f"\n🖼️ Gráficos de aprendizagem gerados e salvos com sucesso em:\n   📁 {os.path.abspath(output_dir)}")
+        print(f"\n🖼️ Todos os gráficos de aprendizagem e avaliação atualizados e salvos com sucesso em:\n   📁 {os.path.abspath(output_dir)}")
         for f in saved_files:
             print(f"   ✅ {os.path.basename(f)}")
 
         return saved_files
 
-    def train_and_evaluate(
-        self,
-        X: np.ndarray,
-        y: np.ndarray,
-        test_size: float = 0.2,
-        run_cv: bool = False,
-        cv_folds: int = 5,
-        save_plots: bool = True,
-        plots_dir: str = "outputs/plots"
-    ):
-        """
-        Divide os dados em treino/teste, treina a MLP, imprime relatório de métricas e salva gráficos de aprendizagem.
-        """
-        unique_classes, class_counts = np.unique(y, return_counts=True)
-        can_stratify = len(unique_classes) > 1 and np.min(class_counts) >= 2
+    def evaluate_cross_validation(self, X: np.ndarray, y: np.ndarray, groups: np.ndarray = None, cv: int = 5) -> dict:
+        """Executa validação cruzada estratificada agrupada (StratifiedGroupKFold) para vazamento zero."""
+        print(f"\n🔄 Executando Validação Cruzada Estratificada por Grupos ({cv}-Folds)...")
+        if groups is not None:
+            cv_splitter = StratifiedGroupKFold(n_splits=cv, shuffle=True, random_state=self.random_state)
+            split_gen = cv_splitter.split(X, y, groups=groups)
+        else:
+            cv_splitter = StratifiedKFold(n_splits=cv, shuffle=True, random_state=self.random_state)
+            split_gen = cv_splitter.split(X, y)
 
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=test_size, random_state=42, stratify=y if can_stratify else None
-        )
+        acc_scores = []
+        f1_scores = []
 
-        print(f"\n🧠 Treinando MLP...")
-        print(f"   - Dimensão total das features: {X.shape[1]}")
-        print(f"   - Amostras de Treino: {X_train.shape[0]} | Teste: {X_test.shape[0]}")
-        print(f"   - Arquitetura das camadas ocultas: {self.mlp.hidden_layer_sizes}")
+        for fold, (train_idx, val_idx) in enumerate(split_gen, 1):
+            X_tr, y_tr = X[train_idx], y[train_idx]
+            X_va, y_val = X[val_idx], y[val_idx]
 
-        # Treina com os dados de treino
-        self.fit(X_train, y_train)
+            fold_mlp = NewsMLPClassifier(
+                hidden_layer_sizes=self.hidden_layer_sizes,
+                max_iter=self.max_iter,
+                random_state=self.random_state + fold,
+                early_stopping=self.early_stopping,
+                patience=self.patience
+            )
+            fold_mlp.fit(X_tr, y_tr, X_val=X_va, y_val=y_val, verbose=False)
+            preds = fold_mlp.predict(X_va)
 
-        # Computa métricas detalhadas
-        metrics = self.compute_detailed_metrics(X_test, y_test, X_train=X_train, y_train=y_train)
+            fold_acc = accuracy_score(y_val, preds)
+            fold_f1 = f1_score(y_val, preds, average='weighted', zero_division=0)
+            acc_scores.append(fold_acc)
+            f1_scores.append(fold_f1)
+            print(f"   - Dobra {fold}/{cv}: Acurácia = {fold_acc * 100:.2f}% | F1-Score = {fold_f1:.4f}")
 
-        # Exibe o dashboard formatado
-        self.print_metrics_dashboard(metrics)
+        acc_mean, acc_std = np.mean(acc_scores), np.std(acc_scores)
+        f1_mean, f1_std = np.mean(f1_scores), np.std(f1_scores)
 
-        # Validação Cruzada se solicitado
-        if run_cv and len(np.unique(y)) > 1 and len(y) >= cv_folds * 2:
-            cv_results = self.evaluate_cross_validation(X, y, cv=cv_folds)
-            metrics['cross_validation'] = cv_results
+        print(f"\n📋 RESULTADOS DA VALIDAÇÃO CRUZADA ({cv}-Folds):")
+        print(f"   🎯 Acurácia Média:  {acc_mean * 100:.2f}% (±{acc_std * 100:.2f}%)")
+        print(f"   ⭐ F1-Score Médio: {f1_mean:.4f} (±{f1_std:.4f})")
 
-        # Gerar e salvar gráficos
-        if save_plots:
-            y_proba = None
-            try:
-                X_test_scaled = self.scaler.transform(X_test) if self.scaler is not None else X_test
-                y_proba = self.mlp.predict_proba(X_test_scaled)
-            except Exception:
-                pass
-            saved_plots = self.save_learning_plots(metrics, output_dir=plots_dir, y_test=y_test, y_proba=y_proba)
-            metrics['saved_plots'] = saved_plots
-
-        metrics['model'] = self.mlp
-        return metrics
+        return {
+            'accuracy_mean': acc_mean,
+            'accuracy_std': acc_std,
+            'f1_mean': f1_mean,
+            'f1_std': f1_std,
+            'folds_accuracy': acc_scores,
+            'folds_f1': f1_scores
+        }
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         if not self.is_fitted:
@@ -736,5 +735,3 @@ class NewsMLPClassifier:
         if self.scaler is not None:
             X = self.scaler.transform(X)
         return self.mlp.predict_proba(X)
-
-

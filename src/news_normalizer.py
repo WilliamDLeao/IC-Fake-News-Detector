@@ -2,22 +2,62 @@ import re
 
 class NewsNormalizer:
     """
-<<<<<<< HEAD
-    Normalizador de notícias adaptado para o idioma português e para o dataset Central dos Fatos
-    (Boatos.org, G1 Fato ou Fake, Aos Fatos, Agência Lupa, Estadão Verifica, Projeto Comprova).
-=======
-    Normalizador de notícias adaptado para o idioma português e para os datasets Fake.br-Corpus (NILC/USP)
-    e Central dos Fatos (Boatos.org, G1 Fato ou Fake, Aos Fatos, Agência Lupa, Estadão Verifica, Projeto Comprova).
->>>>>>> 2323873 (feat: documentação, versão com 64 bits e output)
+    Normalizador de notícias para detecção de Fake News em Português (Fake.br-Corpus e Central dos Fatos).
+
+    A higienização é rigorosa e 100% cega a classes (label-blind / sem distinção entre fake e real),
+    removendo artefatos de fonte, assinaturas de veículos/agências, créditos de foto e padrões editoriais
+    que causariam vazamento de dados (data leakage) e fariam o modelo detectar a 'origem' em vez de veracidade.
     """
     def __init__(self):
-        self.patterns = {
-            # Prefixos de agências de notícias e autoria jornalística brasileira
-            'news_agency_prefix': r'^[A-ZÀ-Ú\s]+(?:\s*,\s*[A-Z]{2})?\s*\([A-Za-zÀ-Ú\s\.\-]+\)\s*[-–—:]\s*',
-            'g1_author_prefix': r'^Por\s+[A-ZÀ-Úa-zà-ú\s\.\-]+(?:,\s*[A-ZÀ-Úa-zà-ú\s\.\-]+)?\s*[-–—:]\s*',
-            'agency_header': r'^(?:Fonte|Agência|Redação|Da Redação):\s*[A-Za-zÀ-Ú\s]+[-–—:]\s*',
-            
-            # Entidades em Português
+        # 1. Padrões de cabeçalhos de agências, datelines e expedientes jornalísticos
+        self.dateline_patterns = [
+            # Cidades/Estados comuns em cabeçalhos de notícias (ex: "SÃO PAULO (Reuters) -", "BRASÍLIA, DF -", "RIO -")
+            r'^[A-ZÀ-Ú\s]{2,30}(?:\s*,\s*[A-Z]{2})?\s*(?:\([A-Za-zÀ-Ú\s\.\-]+\))?\s*[-–—:]\s*',
+            # Assinatura de autor/jornalista (ex: "Por Fulano de Tal, G1, São Paulo -")
+            r'^Por\s+[A-ZÀ-Úa-zà-ú\s\.\-]+(?:,\s*[A-ZÀ-Úa-zà-ú\s\.\-]+)*\s*[-–—:]\s*',
+            # Cabeçalhos explícitos de agência/redação
+            r'^(?:Fonte|Agência|Redação|Da Redação|Reportagem|Correspondente):\s*[A-Za-zÀ-Ú\s]+[-–—:]\s*',
+        ]
+
+        # 2. Marcas explícitas de fontes e veículos de imprensa / portais (Fake.br e Central dos Fatos)
+        # Fontes de notícias reais: G1, Folha de S.Paulo, Estadão, Reuters, Folhapress, Agência Brasil, EFE, AFP, BBC
+        # Fontes de fake news conhecidas: Diário do Brasil, A Folha do Brasil, The Jornal Brasil, Top Five TV, Boatos.org
+        # Agências de checagem: Lupa, Aos Fatos, Comprova, Fato ou Fake, Estadão Verifica
+        self.outlet_tokens = [
+            r'\bg1\b', r'\bfolha\s+de\s+s\.?\s*paulo\b', r'\bfolhapress\b', r'\bestad[aã]o\b',
+            r'\bo\s+estado\s+de\s+s\.?\s*paulo\b', r'\breuters\b', r'\bag[eê]ncia\s+brasil\b',
+            r'\bafp\b', r'\befe\b', r'\bbbc\s+brasil\b', r'\bbbc\b', r'\bglobo(?:\.com)?\b',
+            r'\bdi[aá]rio\s+do\s+brasil\b', r'\ba\s+folha\s+do\s+brasil\b', r'\bthe\s+jornal\s+brasil\b',
+            r'\btop\s+five\s+tv\b', r'\bboatos\.org\b', r'\bag[eê]ncia\s+lupa\b', r'\baos\s+fatos\b',
+            r'\bfato\s+ou\s+fake\b', r'\bprojeto\s+comprova\b', r'\bestad[aã]o\s+verifica\b'
+        ]
+
+        # 3. Padrões editoriais, chamadas de mídia e boilerplates
+        self.editorial_patterns = [
+            # Padrões de créditos de foto e imagem (ex: "Foto: Reprodução / Twitter", "(Foto: Reuters)")
+            r'\((?:foto|imagem|cr[eé]dito|fonte)[^)]*\)',
+            r'\[(?:foto|imagem|cr[eé]dito|fonte)[^\]]*\]',
+            r'(?:foto|imagem|cr[eé]dito|reprodu[cç][aã]o)\s*[:\-–—]\s*[^,\n\.]+',
+
+            # Padrões entre parênteses e colchetes no início e fim de parágrafos
+            r'^\s*[\(\[][^()\[\]]*[\)\]]\s*',
+            r'\s*[\(\[][^()\[\]]*[\)\]]\s*$',
+
+            # Chamadas editoriais e de multimídia
+            r'^\s*(?:v[ií]deo|audio|[aá]udio|photos?|fotos?|pictures?|imagens?|watch|assista|listen|ou[cç]a|read|leia|live|ao vivo|exclusive|exclusivo|breaking|urgente|plant[aã]o|[uú]ltima hora|just in)\s*[:\-–—]\s*',
+            r'\s*[-–—:]\s*(?:v[ií]deo|audio|[aá]udio|photos?|fotos?|pictures?|imagens?|watch|assista|listen|ou[cç]a|read|leia|live|ao vivo|exclusive|exclusivo|breaking|urgente|plant[aã]o|[uú]ltima hora)\s*$',
+
+            # Chamadas de redes sociais e compartilhamento
+            r'(?:compartilhe|inscreva-se|siga-nos|siga|curta|leia mais|veja mais|leia tamb[eé]m|confira|acesse)\s+(?:no|na|pelo|pela|em)?\s*(?:facebook|twitter|instagram|whatsapp|telegram|youtube|site|aqui)\b[^\.\n]*',
+            r'adicione\s+nosso\s+n[uú]mero\s+(?:de\s+)?whats[a-z]*:?[^\.\n]*',
+            r'se\s+voc[eê]\s+quiser\s+sugerir\s+um\s+tema[^\.\n]*',
+            r'conte[uú]do\s+verificado:?[^\.\n]*',
+            r'#(?:boato|fato|fake|fatooufake|comprova)\b',
+            r'^\s*(?:[eé]\s+)?#(?:fato|fake|boato)\b[:\s\-–—]*',
+        ]
+
+        # 4. Entidades normativas padronizadas
+        self.entity_patterns = {
             'url': r'https?://\S+|www\.\S+',
             'email': r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b',
             'mention': r'@\w+',
@@ -26,95 +66,47 @@ class NewsNormalizer:
             'currency': r'R\$\s?\d+(?:[.,]\d+)*(?:\s*(?:milhões|bilhões|trilhões|mil|mil reais|reais))?|\b\d+(?:[.,]\d+)*\s*(?:reais|milhões de reais|bilhões de reais)\b',
             'date_textual': r'\b\d{1,2}\s+de\s+(?:janeiro|fevereiro|março|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)(?:\s+de\s+\d{2,4})?\b',
             'date_numeric': r'\b\d{1,2}[/\.-]\d{1,2}[/\.-]\d{2,4}\b',
-            'name': r'\b[A-ZÀ-Ú][a-zà-ú]+(?:\s+(?:de|da|do|dos|das|e)\s+[A-ZÀ-Ú][a-zà-ú]+|\s+[A-ZÀ-Ú][a-zà-ú]+)+\b',
-            'acronym_org': r'\b(?!(?:URL|EMAIL|MENCAO|HASHTAG|TELEFONE|VALOR_MONETARIO|DATA|NUMERO|NOME_PESSOA|ORGANIZACAO)\b)[A-ZÀ-Ú]{2,}\b',
             'number': r'\b\d+(?:[.,]\d+)*\b'
         }
-        
-        # Padrões editoriais e boilerplates específicos do Central dos Fatos
-        self.editorial_patterns = [
-            # Padrões entre parênteses e colchetes no início e fim (sem cruzar texto intermediário)
-            r'^\s*[\(\[][^()\[\]]*[\)\]]\s*',
-            r'\s*[\(\[][^()\[\]]*[\)\]]\s*$',
-            
-            # Chamadas editoriais com pontuação/prefixos em PT e EN
-            r'^\s*(?:V[IÍ]DEO|AUDIO|ÁUDIO|PHOTOS?|FOTOS?|PICTURES?|IMAGENS?|WATCH|ASSISTA|LISTEN|OU[CÇ]A|READ|LEIA|LIVE|AO VIVO|EXCLUSIVE|EXCLUSIVO|BREAKING|URGENTE|PLANT[AÃ]O|[UÚ]LTIMA HORA|JUST IN)\s*[:\-–—]\s*',
-            r'\s*[-–—:]\s*(?:V[IÍ]DEO|AUDIO|ÁUDIO|PHOTOS?|FOTOS?|PICTURES?|IMAGENS?|WATCH|ASSISTA|LISTEN|OU[CÇ]A|READ|LEIA|LIVE|AO VIVO|EXCLUSIVE|EXCLUSIVO|BREAKING|URGENTE|PLANT[AÃ]O|[UÚ]LTIMA HORA)\s*$',
-            
-            # Links internos e chamadas de mídia inline das agências
-            r'\((?:veja|leia|confira|acesse)\s+aqui\)',
-            r'\(Fontes?\s+\d+(?:\s+e\s+\d+)?\)',
-            
-            # Tags de checagem específicas nos textos/títulos
-            r'#(?:boato|fato|fake|fatooufake|comprova)\b',
-            
-            # Cabeçalhos editoriais comuns nas agências de checagem
-            r'^\s*SAIBA MAIS\s*',
-            r'\s*SAIBA MAIS\s*$',
-            r'^\s*Conte[uú]do verificado:\s*',
-            r'^\s*Boato\s*[-–—:]\s*',
-            r'^\s*(?:É\s+)?#(?:FATO|FAKE|boato|fato|fake)\b[:\s\-–—]*',
-            
-            # Rodapés e boilerplates específicos (Boatos.org, G1 Fato ou Fake, Aos Fatos, Comprova, Lupa, etc.)
-            r'Ps\.?:\s*Esse artigo é uma sugestão de diversos leitores.*$',
-            r'Se você quiser sugerir um tema ao Boatos\.org.*$',
-            r'Jornalista e caçador de falcatruas na internet.*$',
-            r'V[ií]deo:\s*Veja como identificar uma mensagem falsa.*$',
-            r'VEJA outras checagens feitas pela equipe do FATO ou FAKE.*$',
-            r'Adicione nosso n[uú]mero de Whats[Aa]pp:.*$',
-            r'Refer[eê]ncias:\s*(?:\d+\..*|\n)+$',
-            r'Fontes:\s*(?:\d+\..*|\n)+$',
-            r'A checagem abaixo foi publicada pelo Projeto Comprova.*',
-            r'A verifica[cç][aã]o foi realizada por uma equipe de jornalistas.*',
-            r'O Projeto Comprova reuniu jornalistas.*',
-            r'Falso,\s*para o Comprova,\s*é todo conte[uú]do.*',
-            r'Enganoso,\s*para o Comprova,\s*é todo conte[uú]do.*',
-            r'At[eé] \d+ de [a-zA-ZÀ-Úà-ú]+,\s*a postagem no (?:Facebook|Twitter|Instagram|TikTok).*$'
-        ]
-        
-        # Termos específicos de chamadas editoriais
-        self.editorial_words = [
-            'breaking news', 'just in', 'ao vivo'
-        ]
-    
-    def normalize_news(self, text: str, is_true_news: bool = False) -> str:
+
+    def normalize_news(self, text: str, is_true_news: bool = None) -> str:
+        """
+        Normaliza o texto de forma agnóstica à classe (label-blind).
+        O argumento `is_true_news` é mantido para compatibilidade, mas propositalmente ignorado,
+        garantindo higienização simétrica sem criar assimetrias artificiais entre classes.
+        """
         if not isinstance(text, str):
             return ""
-        
-<<<<<<< HEAD
-=======
+
+        # Remove BOM se presente
         text = text.lstrip('\ufeff')
-        
->>>>>>> 2323873 (feat: documentação, versão com 64 bits e output)
-        # ETAPA 1: Remover prefixos de agências de notícias e autorias
-        if is_true_news:
-            text = re.sub(self.patterns['news_agency_prefix'], '', text, flags=re.IGNORECASE)
-            text = re.sub(self.patterns['g1_author_prefix'], '', text, flags=re.IGNORECASE)
-            text = re.sub(self.patterns['agency_header'], '', text, flags=re.IGNORECASE)
-        
-        # ETAPA 2: Remoção de traços editoriais, cabeçalhos e rodapés de checagem
+
+        # ETAPA 1: Remoção de datelines de agências no início do texto
+        for pattern in self.dateline_patterns:
+            text = re.sub(pattern, '', text, flags=re.IGNORECASE)
+
+        # ETAPA 2: Remoção de menções a veículos e marcas de imprensa
+        for token_pat in self.outlet_tokens:
+            text = re.sub(token_pat, ' ', text, flags=re.IGNORECASE)
+
+        # ETAPA 3: Remoção de padrões editoriais, créditos de mídia e boilerplates
         for pattern in self.editorial_patterns:
             text = re.sub(pattern, ' ', text, flags=re.IGNORECASE | re.MULTILINE)
-        
-        for word in self.editorial_words:
-            text = re.sub(r'\b' + re.escape(word) + r'\b', '', text, flags=re.IGNORECASE)
-        
-        # ETAPA 3: Entidades e Normalização semântica
-        text = re.sub(self.patterns['url'], ' URL ', text)
-        text = re.sub(self.patterns['email'], ' EMAIL ', text)
-        text = re.sub(self.patterns['mention'], ' MENCAO ', text)
-        text = re.sub(self.patterns['hashtag'], ' HASHTAG ', text)
-        text = re.sub(self.patterns['phone'], ' TELEFONE ', text)
-        text = re.sub(self.patterns['currency'], ' VALOR_MONETARIO ', text, flags=re.IGNORECASE)
-        text = re.sub(self.patterns['date_textual'], ' DATA ', text, flags=re.IGNORECASE)
-        text = re.sub(self.patterns['date_numeric'], ' DATA ', text)
-        text = re.sub(self.patterns['name'], ' NOME_PESSOA ', text)
-        text = re.sub(self.patterns['acronym_org'], ' ORGANIZACAO ', text)
-        text = re.sub(self.patterns['number'], ' NUMERO ', text)
-        
-        # ETAPA 4: Limpeza final
-        text = re.sub(r'[^\w\s]', ' ', text)  # Remove pontuações restantes
-        text = re.sub(r'\s+', ' ', text)      # Normaliza espaços múltiplos
+
+        # ETAPA 4: Normalização de entidades
+        text = re.sub(self.entity_patterns['url'], ' URL ', text)
+        text = re.sub(self.entity_patterns['email'], ' EMAIL ', text)
+        text = re.sub(self.entity_patterns['mention'], ' MENCAO ', text)
+        text = re.sub(self.entity_patterns['hashtag'], ' HASHTAG ', text)
+        text = re.sub(self.entity_patterns['phone'], ' TELEFONE ', text)
+        text = re.sub(self.entity_patterns['currency'], ' VALOR_MONETARIO ', text, flags=re.IGNORECASE)
+        text = re.sub(self.entity_patterns['date_textual'], ' DATA ', text, flags=re.IGNORECASE)
+        text = re.sub(self.entity_patterns['date_numeric'], ' DATA ', text)
+        text = re.sub(self.entity_patterns['number'], ' NUMERO ', text)
+
+        # ETAPA 5: Limpeza estrutural final
+        text = re.sub(r'[^\w\s]', ' ', text)  # Remove pontuações e caracteres especiais
+        text = re.sub(r'\s+', ' ', text)      # Compacta múltiplos espaços em branco
         text = text.strip().lower()
-        
-        return text
+
+        return text

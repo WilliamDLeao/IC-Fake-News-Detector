@@ -1,0 +1,8 @@
+# Dependências Principais
+numpy>=1.24.0
+scipy>=1.10.0
+scikit-learn>=1.2.0
+matplotlib>=3.7.0
+
+# Opcional (para embeddings com Transformers / HuggingFace)
+# sentence-transformers>=2.2.0

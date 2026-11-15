@@ -1,4 +1,5 @@
 import os
+import re
 import csv
 import hashlib
 import numpy as np
@@ -47,11 +48,12 @@ class DatasetHandler:
                 with open(path, "r", encoding="utf-8-sig", errors="replace") as file:
                     content = file.read().strip()
                     if content:
-                        pair_id = extract_id(f)
+                        pair_id = f"fakebr:{extract_id(f)}"
                         samples.append({
                             'text': content,
                             'label': 1,
                             'pair_id': pair_id,
+                            'source': 'fake.br',
                             'source_file': f"fake/{f}"
                         })
             except Exception as e:
@@ -64,11 +66,12 @@ class DatasetHandler:
                 with open(path, "r", encoding="utf-8-sig", errors="replace") as file:
                     content = file.read().strip()
                     if content:
-                        pair_id = extract_id(f)
+                        pair_id = f"fakebr:{extract_id(f)}"
                         samples.append({
                             'text': content,
                             'label': 0,
                             'pair_id': pair_id,
+                            'source': 'fake.br',
                             'source_file': f"true/{f}"
                         })
             except Exception as e:
@@ -91,6 +94,92 @@ class DatasetHandler:
 
         print(f"📄 Fake.br carregado: {len(samples)} notícias ({sum(1 for s in samples if s['label'] == 1)} Fake, {sum(1 for s in samples if s['label'] == 0)} Real)")
         return samples
+
+    @classmethod
+    def load_fake_recogna_corpus(
+        cls,
+        csv_path: str,
+        max_samples_per_class: int = None,
+        min_text_length: int = 30,
+        random_state: int = 42,
+    ):
+        """
+        Carrega o corpus FakeRecogna (CSV) para treino In-Domain combinado com o Fake.br.
+
+        Particularidades tratadas explicitamente:
+        1. O arquivo é UTF-8 **com BOM** (requer `utf-8-sig`); ler como UTF-8 puro corrompe
+           os acentos e cria tokens artificiais;
+        2. A convenção de rótulos é INVERSA à do projeto: no FakeRecogna `Classe=0` é
+           fake/boato e `Classe=1` é notícia real. O rótulo é invertido para o padrão
+           interno (1 = fake, 0 = real);
+        3. Apenas conteúdo textual é usado. `URL`, `Autor`, `Categoria` e `Data` são
+           descartados para não reintroduzir viés de veículo/fonte;
+        4. Título, subtítulo e notícia são concatenados e higienizados depois pelo
+           `NewsNormalizer` (label-blind), que remove marcadores de veredito
+           (ex.: "#boato", "Boato –", "isso é falso") e nomes de veículos;
+        5. `max_samples_per_class` permite equilibrar a contribuição das fontes, evitando
+           que o FakeRecogna (11.902 linhas) domine o Fake.br (7.200) no treino.
+        """
+        if not os.path.exists(csv_path):
+            print(f"⚠️ Dataset FakeRecogna não encontrado: {csv_path}")
+            return []
+
+        records = []
+        invalid_rows = 0
+        with open(csv_path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames is None:
+                print(f"⚠️ Cabeçalho inválido no FakeRecogna: {csv_path}")
+                return []
+
+            for row_index, row in enumerate(reader):
+                classe = str(row.get("Classe", "")).strip()
+                if classe not in {"0", "1"}:
+                    invalid_rows += 1
+                    continue
+
+                # Classe 0 = fake/boato; Classe 1 = real. Inverte para o padrão do projeto.
+                label = 0 if classe == "1" else 1
+
+                parts = []
+                for field in ("Titulo", "Subtitulo", "Noticia"):
+                    value = row.get(field) or ""
+                    value = re.sub(r"\s+", " ", value).strip()
+                    if value:
+                        parts.append(value)
+                text = " ".join(parts).strip()
+
+                if len(text) < min_text_length:
+                    invalid_rows += 1
+                    continue
+
+                records.append({
+                    "text": text,
+                    "label": label,
+                    "pair_id": f"fakerecogna:{row_index}",
+                    "source": "fakerecogna",
+                    "source_file": os.path.basename(csv_path),
+                })
+
+        if max_samples_per_class is not None and max_samples_per_class > 0:
+            rng = np.random.RandomState(random_state)
+            balanced = []
+            for label in (0, 1):
+                class_indices = [i for i, r in enumerate(records) if r["label"] == label]
+                if len(class_indices) > max_samples_per_class:
+                    chosen = rng.choice(class_indices, size=max_samples_per_class, replace=False)
+                    class_indices = sorted(chosen.tolist())
+                balanced.extend(records[i] for i in class_indices)
+            records = balanced
+
+        fake_count = sum(1 for r in records if r["label"] == 1)
+        real_count = sum(1 for r in records if r["label"] == 0)
+        skipped = f"; {invalid_rows} linhas inválidas ignoradas" if invalid_rows else ""
+        print(
+            f"📄 FakeRecogna carregado: {len(records)} notícias "
+            f"({fake_count} Fake, {real_count} Real){skipped}"
+        )
+        return records
 
     @classmethod
     def deduplicate_and_group(
@@ -192,16 +281,28 @@ class DatasetHandler:
         return filtered_samples, filtered_norm_texts, filtered_simhash, final_group_ids
 
     @classmethod
-    def split_stratified_group(cls, samples: list, group_ids: np.ndarray, test_size: float = 0.2, random_state: int = 42):
+    def split_stratified_group(
+        cls,
+        samples: list,
+        group_ids: np.ndarray,
+        test_size: float = 0.2,
+        random_state: int = 42,
+        source_ids: np.ndarray = None,
+    ):
         """
         Realiza a partição treino/teste respeitando integralmente os grupos (pares e quase-duplicatas).
         Garante que NENHUM grupo seja compartilhado entre treino e teste.
+
+        Quando `source_ids` é fornecido, a estratificação passa a ser por (rótulo, fonte),
+        garantindo que TODAS as fontes (Fake.br e FakeRecogna) apareçam em treino E teste
+        nas duas classes. Sem isso, uma fonte poderia cair inteira em um dos lados e o
+        desempenho medido refletiria a fonte, não a veracidade.
         """
         y = np.array([s['label'] for s in samples], dtype=int)
         n_splits = int(round(1.0 / test_size))
-        
-        sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-        train_idx, test_idx = next(sgkf.split(X=np.zeros(len(y)), y=y, groups=group_ids))
+        train_idx, test_idx = cls._split_indices(
+            y, group_ids, n_splits=n_splits, random_state=random_state, source_ids=source_ids
+        )
 
         train_groups = set(group_ids[train_idx])
         test_groups = set(group_ids[test_idx])
@@ -217,7 +318,34 @@ class DatasetHandler:
         print(f"   - Grupos em Teste:    {len(test_groups)}")
         print(f"   - Sobreposição de Grupos (Leakage): {len(leakage)} (0.0% - NENHUM vazamento)")
 
+        if source_ids is not None:
+            source_ids = np.asarray(source_ids)
+            for source in sorted(set(source_ids.tolist())):
+                source_mask_train = source_ids[train_idx] == source
+                source_mask_test = source_ids[test_idx] == source
+                print(
+                    f"   - Fonte '{source}': treino {int(source_mask_train.sum())} "
+                    f"({sum(y[train_idx][source_mask_train] == 1)} Fake / "
+                    f"{sum(y[train_idx][source_mask_train] == 0)} Real) | "
+                    f"teste {int(source_mask_test.sum())} "
+                    f"({sum(y[test_idx][source_mask_test] == 1)} Fake / "
+                    f"{sum(y[test_idx][source_mask_test] == 0)} Real)"
+                )
+
         return train_idx, test_idx
+
+    @staticmethod
+    def _split_indices(y, group_ids, n_splits, random_state, source_ids=None):
+        if source_ids is None:
+            strata = y
+        else:
+            source_ids = np.asarray(source_ids)
+            source_codes = {s: i for i, s in enumerate(sorted(set(source_ids.tolist())))}
+            codes = np.array([source_codes[s] for s in source_ids], dtype=int)
+            strata = y * len(source_codes) + codes
+
+        sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+        return next(sgkf.split(X=np.zeros(len(y)), y=strata, groups=group_ids))
 
     @classmethod
     def load_out_of_domain_dataset(

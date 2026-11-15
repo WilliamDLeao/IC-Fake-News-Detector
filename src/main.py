@@ -20,6 +20,10 @@ from constant import (
     EXECUTAR_AVALIACAO_OOD,
     MAX_AMOSTRAS_OOD,
     OOD_ROTULOS_ESTRITOS,
+    INCLUIR_FAKERECOGNA,
+    FAKERECOGNA_ARQUIVO,
+    EQUILIBRAR_FONTES_POR_CLASSE,
+    MAX_AMOSTRAS_FAKERECOGNA_POR_CLASSE,
 )
 from dataset_handler import DatasetHandler
 from news_normalizer import NewsNormalizer
@@ -66,6 +70,47 @@ def main():
         return
 
     # ---------------------------------------------------------
+    # 1b. Carregamento do FakeRecogna (In-Domain adicional)
+    # ---------------------------------------------------------
+    if INCLUIR_FAKERECOGNA:
+        recogna_candidates = [
+            os.path.join(project_root, "data", FAKERECOGNA_ARQUIVO),
+            os.path.join("data", FAKERECOGNA_ARQUIVO),
+            os.path.join("..", "data", FAKERECOGNA_ARQUIVO),
+            FAKERECOGNA_ARQUIVO,
+        ]
+        recogna_path = next((c for c in recogna_candidates if os.path.exists(c)), None)
+
+        if not recogna_path:
+            print(f"⚠️ FakeRecogna não encontrado ({FAKERECOGNA_ARQUIVO}); seguindo apenas com o Fake.br.")
+        else:
+            fake_br_fake = sum(1 for s in samples if s['label'] == 1)
+            fake_br_real = sum(1 for s in samples if s['label'] == 0)
+
+            max_per_class = MAX_AMOSTRAS_FAKERECOGNA_POR_CLASSE
+            if EQUILIBRAR_FONTES_POR_CLASSE:
+                source_cap = min(fake_br_fake, fake_br_real)
+                max_per_class = source_cap if max_per_class is None else min(max_per_class, source_cap)
+            if max_per_class is not None and max_per_class <= 0:
+                max_per_class = None
+
+            recogna_samples = DatasetHandler.load_fake_recogna_corpus(
+                recogna_path, max_samples_per_class=max_per_class
+            )
+            samples.extend(recogna_samples)
+
+    source_counts = {}
+    for sample in samples:
+        source = sample.get('source', 'fake.br')
+        source_counts.setdefault(source, {'fake': 0, 'real': 0})
+        source_counts[source]['fake' if sample['label'] == 1 else 'real'] += 1
+    combined_summary = " | ".join(
+        f"{source}: {counts['fake']} Fake / {counts['real']} Real"
+        for source, counts in sorted(source_counts.items())
+    )
+    print(f"📚 Corpus combinado para treino: {len(samples)} notícias -> {combined_summary}")
+
+    # ---------------------------------------------------------
     # 2. Normalização Rigorosa e Cega à Classe (Prevenção de Viés de Fonte)
     # ---------------------------------------------------------
     print("\n🔄 [1/6] Normalizando textos com NewsNormalizer (label-blind / sem artefatos de veículos)...")
@@ -90,8 +135,11 @@ def main():
         samples, normalized_texts, simhash_features, tau_hamming=TAU_HAMMING_THRESHOLD
     )
 
-    # Divisão Estratificada por Grupos (StratifiedGroupKFold)
-    train_idx, test_idx = DatasetHandler.split_stratified_group(filtered_samples, group_ids, test_size=0.2, random_state=42)
+    # Divisão Estratificada por Grupos (StratifiedGroupKFold), estratificada também por fonte
+    source_ids = np.array([s.get('source', 'fake.br') for s in filtered_samples])
+    train_idx, test_idx = DatasetHandler.split_stratified_group(
+        filtered_samples, group_ids, test_size=0.2, random_state=42, source_ids=source_ids
+    )
 
     # Separação dos subconjuntos de Treino e Teste
     norm_train = [filtered_norm_texts[i] for i in train_idx]
@@ -196,6 +244,44 @@ def main():
 
     mlp.fit(X_train, y_train)
     metrics = mlp.compute_detailed_metrics(X_test, y_test, X_train=X_train, y_train=y_train)
+
+    # ---------------------------------------------------------
+    # 7b. Desempenho por fonte (detecta viés de origem/veículo)
+    # ---------------------------------------------------------
+    sources_test = np.array([filtered_samples[i].get('source', 'fake.br') for i in test_idx])
+    print("\n🔬 [6b/6] Desempenho por fonte no teste (auditoria de viés de origem):")
+    for source in sorted(set(sources_test.tolist())):
+        source_mask = sources_test == source
+        if int(source_mask.sum()) < 20 or len(np.unique(y_test[source_mask])) < 2:
+            print(f"   - {source}: amostras insuficientes para avaliação isolada.")
+            continue
+
+        source_positions = np.where(source_mask)[0]
+        source_metrics = mlp.compute_detailed_metrics(X_test[source_mask], y_test[source_mask])
+        source_baseline = baseline.evaluate(
+            [norm_test[i] for i in source_positions], y_test[source_mask]
+        )
+        print(
+            f"   - {source}: n={int(source_mask.sum())} | "
+            f"MLP acc {source_metrics['accuracy'] * 100:.2f}% (F1 {source_metrics['f1_score_weighted']:.4f}) | "
+            f"Baseline acc {source_baseline['accuracy'] * 100:.2f}% (F1 {source_baseline['f1_score_weighted']:.4f})"
+        )
+
+        source_lengths = np.array(
+            [len(filtered_samples[test_idx[pos]]['text']) for pos in source_positions], dtype=float
+        )
+        source_matched = ShortcutAuditor.length_matched_indices(
+            source_lengths, y_test[source_mask], n_bins=5, random_state=42
+        )
+        if len(source_matched) >= 20 and len(np.unique(y_test[source_mask][source_matched])) == 2:
+            matched_metrics = mlp.compute_detailed_metrics(
+                X_test[source_mask][source_matched], y_test[source_mask][source_matched]
+            )
+            print(
+                f"     ↳ comprimento pareado (n={len(source_matched)}): "
+                f"MLP acc {matched_metrics['accuracy'] * 100:.2f}% "
+                f"(F1 {matched_metrics['f1_score_weighted']:.4f})"
+            )
 
     # ---------------------------------------------------------
     # 8. Avaliação Fora do Domínio (Out-of-Domain - Central dos Fatos)

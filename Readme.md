@@ -2,7 +2,7 @@
 
 Sistema avançado de detecção e classificação de notícias falsas (*Fake News*) que combina **assinaturas binárias de similaridade estrutural (SimHash)** e **representações semânticas densas (Embeddings)** através de uma rede neural **Perceptron Multicamadas (MLP)**.
 
-O projeto é adaptado para o idioma português (PT-BR) com suporte prioritário ao benchmark **Fake.br-Corpus (NILC/USP)** organizado nas pastas `data/fake/` e `data/true/` (7.200 notícias alinhadas e balanceadas), mantendo compatibilidade com o dataset **Central dos Fatos** e bases convencionais (`True.csv` / `Fake.csv`).
+O projeto é adaptado para o idioma português (PT-BR) com suporte prioritário ao benchmark **Fake.br-Corpus (NILC/USP)** organizado nas pastas `data/fake/` e `data/true/` (7.200 notícias alinhadas e balanceadas) e ao corpus **FakeRecogna** (`data/FakeRecogna.csv`, 11.902 notícias), combinados no treinamento In-Domain com balanceamento de fontes. Mantém compatibilidade com o dataset **Central dos Fatos** para avaliação Out-of-Domain e com bases convencionais (`True.csv` / `Fake.csv`).
 
 ---
 
@@ -57,7 +57,9 @@ O projeto é adaptado para o idioma português (PT-BR) com suporte prioritário 
 Fake-News-Detector/
 ├── data/
 │   ├── fake/                 # 3.600 arquivos .txt de Fake News (Fake.br-Corpus)
-│   └── true/                 # 3.600 arquivos .txt de Notícias Reais (Fake.br-Corpus)
+│   ├── true/                 # 3.600 arquivos .txt de Notícias Reais (Fake.br-Corpus)
+│   ├── FakeRecogna.csv       # 11.902 notícias (Classe 0 = fake / Classe 1 = real)
+│   └── central_de_fatos.csv  # Corpus externo para avaliação Out-of-Domain
 ├── outputs/
 │   ├── fingerprints/         # Saídas de SimHash e comparações
 │   └── plots/                # Gráficos de convergência, ROC/PR e métricas
@@ -69,7 +71,7 @@ Fake-News-Detector/
 │   ├── news_normalizer.py      # Normalizador de texto e entidades PT-BR (label-blind)
 │   ├── fingerprintgenerator.py # Gerador de SimHash e vetores binários
 │   ├── embedding_generator.py  # Gerador de embeddings semânticos (TF-IDF+SVD / Transformers)
-│   ├── dataset_handler.py      # Deduplicação, agrupamento e split sem vazamento
+│   ├── dataset_handler.py      # Deduplicação, balanceamento de fontes e split sem vazamento
 │   ├── baseline_model.py       # Baseline TF-IDF + Regressão Logística / Naive Bayes
 │   ├── mlp_model.py            # Concatenação de features e rede neural MLP
 │   ├── shortcut_audit.py       # Classificador "só de atalhos" (metadados/artefatos)
@@ -94,7 +96,7 @@ Responsável pela limpeza e padronização das notícias em português, de forma
   - `DATA` (`dd/mm/aaaa` e `12 de janeiro de 2021`)
   - `NUMERO` (demais números)
 
-No modo `aggressive=True` (padrão do pipeline), esses placeholders são **removidos** em vez de mantidos, junto com boilerplates de engajamento, para que a frequência dos próprios placeholders não se torne atalho. Veja `NORMALIZACAO_AGRESSIVA` em `constant.py`.
+No modo `aggressive=True` (padrão do pipeline), esses placeholders são **removidos** em vez de mantidos, junto com boilerplates de engajamento. No FakeRecogna também são removidos, de forma simétrica (label-blind), os marcadores de veredito típicos de agências de checagem — `#boato`, `Boato –`, `Isso é falso`, `É falso que`, `fato ou fake`, `veja o que é #FATO ou #FAKE` e o léxico `fake/boato/falso/falsa/verdadeiro/verdadeira` — para que a frequência desses termos não se torne atalho de fonte. Veja `NORMALIZACAO_AGRESSIVA` em `constant.py`.
 
 ### 2. `FingerprintGenerator` (`fingerprintgenerator.py`)
 - Divide o texto em $n$-gramas de 4 caracteres.
@@ -110,8 +112,21 @@ No modo `aggressive=True` (padrão do pipeline), esses placeholders são **remov
 - **Deduplicação exata** por SHA-256 do texto normalizado.
 - **Agrupamento de quase-duplicatas** por Distância de Hamming normalizada do SimHash (Union-Find).
 - **Agrupamento dos pares alinhados** do Fake.br (`fake/N.txt` + `true/N.txt`), garantindo que nunca caiam em lados opostos do split.
-- **Divisão `StratifiedGroupKFold`**: nenhum grupo aparece simultaneamente em treino e teste (vazamento zero).
+- **Carregamento do FakeRecogna** com `utf-8-sig` (o CSV tem BOM), inversão de rótulos (`Classe 0` = fake, `Classe 1` = real) e concatenação de título/subtítulo/notícia. `URL`, `Autor`, `Categoria` e `Data` são descartados para evitar viés de veículo/fonte.
+- **Balanceamento de fontes**: cada classe do FakeRecogna é limitada ao menor número de exemplos por classe do Fake.br (3.600 por classe no protocolo padrão), evitando que a fonte maior domine o treino.
+- **Divisão `StratifiedGroupKFold` estratificada por (rótulo, fonte)**: nenhum grupo aparece em treino e teste, e Fake.br/FakeRecogna aparecem nos dois lados nas duas classes.
 - **Carregamento Out-of-Domain** do *Central dos Fatos* para avaliação de generalização externa.
+
+### 4b. Controle de viés ao integrar o FakeRecogna
+O FakeRecogna tem duas fontes distintas por classe (fake vindo de agências de checagem; real vindo de portais como UOL/G1). Para impedir que o modelo aprenda a **origem** em vez da **veracidade**, o pipeline aplica:
+1. **Leitura correta** (`utf-8-sig`) e **inversão de rótulos** (`Classe 0` = fake, `Classe 1` = real);
+2. **Uso exclusivo do texto**, descartando URL, autor, categoria e data;
+3. **Normalização simétrica** que remove nomes de veículos, `#boato`, `Boato –`, vereditos (`Isso é falso`, `É falso que`) e o léxico de veredito;
+4. **Balanceamento de fontes** (3.600 exemplos por classe de cada corpus), evitando dominância do corpus maior;
+5. **Split estratificado por (rótulo, fonte)**, com zero grupos compartilhados entre treino e teste;
+6. **Avaliação por fonte** e com **comprimento pareado**, reportadas separadamente para Fake.br e FakeRecogna. Essas métricas são a forma mais honesta de detectar viés residual de origem.
+
+Ainda assim, o FakeRecogna é um corpus de checagem: restando diferenças de estilo entre checadores e portais, os resultados por fonte (não apenas a acurácia global) devem ser usados para conclusões sobre generalização.
 
 ### 5. `BaselineModel` (`baseline_model.py`)
 - **TF-IDF + Regressão Logística** (e opcionalmente Naive Bayes Multinomial).
@@ -238,6 +253,12 @@ FINGERPRINT_BITS = 64
 
 # Distância de Hamming normalizada para quase-duplicatas
 TAU_HAMMING_THRESHOLD = 0.05
+
+# Inclusão e balanceamento do FakeRecogna no treino In-Domain
+INCLUIR_FAKERECOGNA = True
+FAKERECOGNA_ARQUIVO = "FakeRecogna.csv"
+EQUILIBRAR_FONTES_POR_CLASSE = True   # limita cada classe ao tamanho do Fake.br
+MAX_AMOSTRAS_FAKERECOGNA_POR_CLASSE = None  # limite absoluto opcional
 ```
 
 ---
@@ -276,30 +297,41 @@ mlp.print_metrics_dashboard(metrics)
 
 ---
 
-## 📊 Resultados da Execução Completa (Fake.br, 7.200 notícias)
+## 📊 Resultados da Execução Completa (Fake.br + FakeRecogna, 14.400 notícias)
 
-Protocolo: normalização agressiva (label-blind) + SimHash 64 bits + LSA 128 dims + MLP (128, 64), divisão 80/20 com `StratifiedGroupKFold`, deduplicação exata e agrupamento de quase-duplicatas/pares alinhados (vazamento zero).
+Protocolo: normalização agressiva (label-blind) + SimHash 64 bits + LSA 128 dims + MLP (128, 64), divisão 80/20 com `StratifiedGroupKFold` **estratificado por (rótulo, fonte)**, deduplicação exata e agrupamento de quase-duplicatas/pares alinhados (vazamento zero). O treino combina **3.600 fake + 3.600 real do Fake.br** e **3.600 fake + 3.600 real do FakeRecogna**.
 
 | Métrica | MLP híbrida | Baseline TF-IDF + LogReg |
 |---|---:|---:|
-| Acurácia (IC 95%) | 95,55% [94,44; 96,53] | **96,18%** ± 1,00 |
-| F1-Score (Weighted) | 0,9555 | **0,9618** |
-| ROC-AUC | 0,9903 | **0,9936** |
-| MCC | 0,9111 | — |
+| Acurácia (IC 95%) | 92,53% [91,53; 93,51] | **94,27%** ± 0,85 |
+| F1-Score (Weighted) | 0,9253 | **0,9427** |
+| ROC-AUC | 0,9803 | **0,9877** |
+| MCC | 0,8507 | — |
+
+### 🔬 Desempenho por fonte (auditoria de viés de origem)
+
+| Fonte (teste) | MLP híbrida | Baseline TF-IDF | MLP — comprimento pareado |
+|---|---:|---:|---:|
+| Fake.br (n=1.440) | 94,72% | **96,25%** | 80,45% (n=312) |
+| FakeRecogna (n=1.440) | 90,35% | **92,29%** | **89,59%** (n=1.076) |
+| Global (n=2.880) | 92,53% | **94,27%** | 90,41% (n=1.752) |
+
+- O Fake.br continua sendo o subconjunto mais dependente do atalho de comprimento: cai de 94,72% para 80,45% no protocolo pareado.
+- O FakeRecogna cai pouco (90,35% → 89,59%), indicando que, após remover os marcadores de veredito e balancear as fontes, o sinal aprendido nele depende menos do tamanho.
+- Reportar por fonte evita esconder viés de origem atrás de uma média global.
 
 ### 🕵️ Auditoria de atalhos
 
 | Classificador "só de atalhos" | Acurácia | ROC-AUC | Risco |
 |---|---:|---:|---|
-| Artefatos **antes** da normalização | 87,07% | 0,9302 | crítico |
-| Artefatos **depois** da normalização | 57,33% | 0,6062 | moderado |
-| Metadados **+ comprimento** | 95,97% | 0,9897 | crítico |
+| Artefatos **antes** da normalização | 82,99% | 0,8783 | crítico |
+| Artefatos **depois** da normalização | 54,83% | 0,6005 | **baixo** |
+| Metadados **+ comprimento** | 87,95% | 0,9557 | crítico |
 
-- **Vazamento de comprimento:** real ≈ 6.675 caracteres vs. fake ≈ 1.124 (mediana 5.581 vs. 956). Esse é o atalho dominante e não é removível por pré-processamento de texto.
-- **Avaliação com comprimento pareado** (322 amostras de teste, mesmas faixas de tamanho): MLP **85,09%** (F1 0,8509) e baseline **83,85%** (F1 0,8384). A queda de ~10,5 p.p. em relação ao teste global quantifica o quanto o desempenho aparente dependia do tamanho.
-- **Controle de vazamento:** 2 duplicatas exatas removidas, 135 pares de quase-duplicatas agrupados, 3.465 grupos, 0 grupos compartilhados entre treino e teste.
-- **Sobreajuste:** melhor `val_loss` na época 7, early stopping na época 15, gap treino/teste de 3,89 p.p.
-- **Achado principal:** após higienizar artefatos, o classificador só de atalhos cai de 87,07% para 57,33%; porém o comprimento ainda permite ~96%. Portanto, resultados de Fake.br devem ser reportados também no protocolo de comprimento pareado.
+- **Vazamento de comprimento:** no conjunto combinado, real ≈ 3.749 caracteres vs. fake ≈ 909. Esse é o atalho dominante e não é removível por pré-processamento de texto.
+- **Controle de vazamento:** 3 duplicatas exatas removidas, 142 pares de quase-duplicatas agrupados, 10.657 grupos, 0 grupos compartilhados entre treino e teste.
+- **Sobreajuste:** melhor `val_loss` na época 4, early stopping na época 12, gap treino/teste de 4,50 p.p.
+- **Achado principal:** após higienizar artefatos, o classificador só de atalhos cai de 82,99% para 54,83% (risco baixo); porém o comprimento ainda permite 87,95%. Portanto, os resultados devem ser reportados também no protocolo de comprimento pareado e por fonte.
 
 ### 🌐 Avaliação Out-of-Domain (Central dos Fatos)
 
@@ -307,14 +339,14 @@ Protocolo: corpus externo com **rotulagem estrita** (ratings ambíguos como "de 
 
 | Métrica (OOD) | MLP híbrida | Baseline TF-IDF + LogReg |
 |---|---:|---:|
-| Acurácia global (n=680, 340/340) | 62,21% | **66,62%** |
-| F1-Score | 0,6088 | **0,6567** |
-| ROC-AUC | 0,7062 | **0,7478** |
-| Comprimento pareado (n=500) — Acurácia | 57,60% | **60,80%** |
-| Comprimento pareado (n=500) — F1 | 0,5643 | **0,5972** |
+| Acurácia global (n=680, 340/340) | 73,68% | **75,59%** |
+| F1-Score | 0,7339 | **0,7540** |
+| ROC-AUC | 0,7932 | **0,8044** |
+| Comprimento pareado (n=500) — Acurácia | 68,60% | **70,00%** |
+| Comprimento pareado (n=500) — F1 | 0,6830 | **0,6974** |
 
-- **Queda de generalização:** 95,55% (in-domain) → 62,21% (OOD), ou **+33,35 p.p.** de erro. A queda é esperada em fake news por mudança de domínio/tempo e mostra que o desempenho in-domain não transfere diretamente.
-- **Comprimento pareado OOD:** cai para 57,60% (MLP) e 60,80% (baseline), confirmando que parte do sinal aprendido é específica do Fake.br.
+- **Queda de generalização:** 92,53% (in-domain) → 73,68% (OOD), ou **+18,86 p.p.** de erro. A queda é esperada em fake news por mudança de domínio/tempo, mas diminuiu com a inclusão do FakeRecogna (antes: 62,21% OOD com apenas Fake.br).
+- **Comprimento pareado OOD:** cai para 68,60% (MLP) e 70,00% (baseline), confirmando que parte do sinal aprendido ainda é específica dos corpora de treino.
 - **Baseline vence a MLP no domínio externo:** o TF-IDF + LogReg generaliza melhor que a representação híbrida (SimHash + LSA) quando o vocabulário muda.
 
 Os gráficos são salvos em `outputs/plots/` (`learning_loss_curve.png`, `confusion_matrix.png`, `roc_and_pr_curves.png`, `metrics_summary_barchart.png`, `full_evaluation_dashboard.png`), o relatório de atalhos em `outputs/shortcut_audit_report.txt` e o relatório OOD em `outputs/ood_report.txt`.

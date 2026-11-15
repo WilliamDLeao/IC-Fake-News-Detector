@@ -2,7 +2,7 @@
 # Suporta formato decimal (ex: 0.1 para 10%, 1.0 para 100%) ou inteiro (ex: 10 para 10%, 100 para 100%)
 PORCENTAGEM_ANALISADA = 100
 
-# Tamanho padrão das assinaturas/fingerprints SimHash em bits (512 bits)
+# Tamanho padrão das assinaturas/fingerprints SimHash em bits (64 bits)
 FINGERPRINT_BITS = 64
 
 # Limiar para quase-duplicatas via distância de Hamming normalizada (ex: 0.05)
@@ -31,3 +31,15 @@ EXECUTAR_AVALIACAO_OOD = True
 MAX_AMOSTRAS_OOD = 1500
 # Descarta ratings ambíguos ("de olho", "impreciso") em vez de rotulá-los como fake.
 OOD_ROTULOS_ESTRITOS = True
+
+# Inclusão do corpus FakeRecogna no treinamento In-Domain.
+# O CSV usa UTF-8 com BOM e a convenção Classe=0 (fake) / Classe=1 (real), invertida
+# em relação ao padrão interno do projeto (o loader trata isso automaticamente).
+INCLUIR_FAKERECOGNA = True
+FAKERECOGNA_ARQUIVO = "FakeRecogna.csv"
+
+# Equilíbrio entre fontes: limita cada classe do FakeRecogna ao menor número de
+# exemplos por classe do Fake.br, evitando que a fonte maior domine o treino.
+EQUILIBRAR_FONTES_POR_CLASSE = True
+# Limite absoluto opcional por classe (None = usar o limite derivado do Fake.br).
+MAX_AMOSTRAS_FAKERECOGNA_POR_CLASSE = None

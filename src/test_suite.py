@@ -309,6 +309,113 @@ class TestFakeNewsDetectorPipeline(unittest.TestCase):
             self.assertIn("accuracy", result["baseline"])
             self.assertIn("RELATÓRIO OUT-OF-DOMAIN", OODEvaluator.format_report(result))
 
+    @staticmethod
+    def _write_fake_recogna_csv(path):
+        fields = ["Titulo", "Subtitulo", "Noticia", "Categoria", "Data", "Autor", "URL", "Classe"]
+        rows = [
+            {
+                "Titulo": "Papa Francisco foi preso #boato",
+                "Subtitulo": "Boato – Ocorreu um apagão no Vaticano.",
+                "Noticia": "o papa francisco preso acusação tráfico crianças e fraudes",
+                "Categoria": "religiao", "Data": "11/01/2021", "Autor": "Checagem",
+                "URL": "https://www.boatos.org/papa.html", "Classe": "0",
+            },
+            {
+                "Titulo": "É falso que vacina implanta chip",
+                "Subtitulo": "Isso é falso.",
+                "Noticia": "mensagem enganosa circula redes sociais sobre vacina e chip",
+                "Categoria": "saude", "Data": "10/01/2021", "Autor": "Checagem",
+                "URL": "https://www.e-farsas.com/vacina.html", "Classe": "0",
+            },
+            {
+                "Titulo": "Governo anuncia novas medidas econômicas",
+                "Subtitulo": "Pacote será detalhado na sexta-feira.",
+                "Noticia": "o ministério da economia anunciar novas medidas para o país",
+                "Categoria": "economia", "Data": "09/01/2021", "Autor": "Redação",
+                "URL": "https://noticias.uol.com.br/economia.html", "Classe": "1",
+            },
+            {
+                "Titulo": "Pesquisa aponta melhora na saúde pública",
+                "Subtitulo": "",
+                "Noticia": "estudo divulgado nesta semana aponta melhora nos indicadores",
+                "Categoria": "saude", "Data": "08/01/2021", "Autor": "Redação",
+                "URL": "https://g1.globo.com/saude.html", "Classe": "1",
+            },
+            {
+                "Titulo": "Linha inválida sem rótulo",
+                "Subtitulo": "", "Noticia": "texto sem classe definida no csv",
+                "Categoria": "", "Data": "", "Autor": "", "URL": "", "Classe": "",
+            },
+            {
+                "Titulo": "Curto", "Subtitulo": "", "Noticia": "curto",
+                "Categoria": "", "Data": "", "Autor": "", "URL": "", "Classe": "0",
+            },
+        ]
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+
+    def test_15_fake_recogna_loading_and_label_inversion(self):
+        """FakeRecogna deve ler BOM, inverter Classe 0/1 e concatenar os campos de texto"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "FakeRecogna.csv")
+            self._write_fake_recogna_csv(path)
+            samples = DatasetHandler.load_fake_recogna_corpus(path)
+
+            self.assertEqual(len(samples), 4)
+            self.assertEqual(sum(s["label"] == 1 for s in samples), 2)
+            self.assertEqual(sum(s["label"] == 0 for s in samples), 2)
+            self.assertTrue(all(s["source"] == "fakerecogna" for s in samples))
+            self.assertEqual(len({s["pair_id"] for s in samples}), 4)
+            self.assertTrue(all("Papa" in s["text"] or "Governo" in s["text"]
+                                or "Pesquisa" in s["text"] or "vacina" in s["text"]
+                                for s in samples))
+
+            capped = DatasetHandler.load_fake_recogna_corpus(path, max_samples_per_class=1)
+            self.assertEqual(len(capped), 2)
+            self.assertEqual(sum(s["label"] == 1 for s in capped), 1)
+            self.assertEqual(sum(s["label"] == 0 for s in capped), 1)
+
+    def test_16_normalizer_removes_fake_recogna_verdict_artifacts(self):
+        """Marcadores de veredito do FakeRecogna devem sumir na normalização label-blind"""
+        text = (
+            "#boato Papa é preso. Boato – Isso é falso. "
+            "É falso que o governo tenha criado um imposto novo. "
+            "A notícia verdadeira segue com o conteúdo."
+        )
+        norm = NewsNormalizer(aggressive=True).normalize_news(text)
+
+        for artifact in ["#boato", "boato", "isso e falso", "e falso que"]:
+            self.assertNotIn(artifact, norm)
+        self.assertIn("governo", norm)
+        self.assertIn("imposto", norm)
+
+    def test_17_source_stratified_group_split(self):
+        """O split por (rótulo, fonte) deve manter Fake.br e FakeRecogna em treino e teste"""
+        samples = []
+        sources = []
+        for source in ("fake.br", "fakerecogna"):
+            for label in (0, 1):
+                for i in range(100):
+                    samples.append({"text": f"{source} texto {label} {i}", "label": label})
+                    sources.append(source)
+        group_ids = np.arange(len(samples))
+        sources = np.array(sources)
+
+        train_idx, test_idx = DatasetHandler.split_stratified_group(
+            samples, group_ids, test_size=0.2, random_state=42, source_ids=sources
+        )
+
+        self.assertEqual(len(set(group_ids[train_idx]).intersection(set(group_ids[test_idx]))), 0)
+        for source in ("fake.br", "fakerecogna"):
+            self.assertGreater(int(np.sum(sources[train_idx] == source)), 0)
+            self.assertGreater(int(np.sum(sources[test_idx] == source)), 0)
+            train_labels = {samples[i]["label"] for i in train_idx if sources[i] == source}
+            test_labels = {samples[i]["label"] for i in test_idx if sources[i] == source}
+            self.assertEqual(train_labels, {0, 1})
+            self.assertEqual(test_labels, {0, 1})
+
 if __name__ == "__main__":
     print("=" * 60)
     print("🧪 EXECUTANDO BATERIA DE TESTES DO PIPELINE")

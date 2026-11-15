@@ -36,7 +36,8 @@ class NewsNormalizer:
             r'\bafp\b', r'\befe\b', r'\bbbc\s+brasil\b', r'\bbbc\b', r'\bglobo(?:\.com)?\b',
             r'\bdi[aá]rio\s+do\s+brasil\b', r'\ba\s+folha\s+do\s+brasil\b', r'\bthe\s+jornal\s+brasil\b',
             r'\btop\s+five\s+tv\b', r'\bboatos\.org\b', r'\bag[eê]ncia\s+lupa\b', r'\baos\s+fatos\b',
-            r'\bfato\s+ou\s+fake\b', r'\bprojeto\s+comprova\b', r'\bestad[aã]o\s+verifica\b'
+            r'\bfato\s+(?:ou\s+)?fake\b', r'\bprojeto\s+comprova\b', r'\bestad[aã]o\s+verifica\b',
+            r'\be[\s-]?farsas\b', r'\bchecamos\b', r'\bfatooufake\b'
         ]
 
         # 3. Padrões editoriais, chamadas de mídia e boilerplates
@@ -61,6 +62,13 @@ class NewsNormalizer:
             r'conte[uú]do\s+verificado:?[^\.\n]*',
             r'#(?:boato|fato|fake|fatooufake|comprova)\b',
             r'^\s*(?:[eé]\s+)?#(?:fato|fake|boato)\b[:\s\-–—]*',
+
+            # Marcadores de veredito típicos de agências de checagem (FakeRecogna).
+            # São label-blind: a mesma remoção é aplicada a fake e real.
+            r'\bboato\s*[–—:-]\s*',
+            r'\b(?:isso|isto|mas\s+(?:isso|isto))\s+[eé]\s+(?:falso|fake|mentira|boato)\b',
+            r'\b[eé]\s+(?:falso|fake|mentira|boato)\s+que\b',
+            r'^\s*(?:boato|fake|falso|falsa)\b\s*[:\-–—]\s*',
         ]
 
         # 3b. Boilerplates e chamadas de engajamento (aplicados no modo agressivo)
@@ -75,6 +83,11 @@ class NewsNormalizer:
             r'\bpor\s+reda[cç][aã]o\b',
             r'\bda\s+reda[cç][aã]o\b',
             r'\bfonte\s*:[^\.\n]*',
+            r'veja\s+o\s+que\s+[eé][^\.\n]*',
+            r'\bequip(?:e|ar)\s+(?:checar|checou|verificar|verificou)\s+(?:o|a|os|as)?\s*(?:principal(?:is)?|declara[cç][aã]o|declara[cç][oõ]es)\b',
+            # Léxico de veredito típico de agências de checagem (presente em massa no FakeRecogna).
+            # Removido simetricamente para não virar atalho de fonte/classe.
+            r'\b(?:fake|boato|falso|falsa|falsos|falsas|verdadeiro|verdadeira|verdadeiros|verdadeiras)\b',
             r'<[^>]{1,80}>',              # tags HTML residuais
             r'[\u200b-\u200f\u2060\ufeff]',  # caracteres invisíveis / zero-width
         ]

@@ -220,19 +220,33 @@ class DatasetHandler:
         return train_idx, test_idx
 
     @classmethod
-    def load_out_of_domain_dataset(cls, csv_path: str, max_samples: int = None, balance_classes: bool = True, random_state: int = 42):
+    def load_out_of_domain_dataset(
+        cls,
+        csv_path: str,
+        max_samples: int = None,
+        balance_classes: bool = True,
+        random_state: int = 42,
+        strict_labels: bool = True,
+    ):
         """
         Carrega notícias de checagem do repositório Central dos Fatos para avaliação Out-of-Domain (OOD).
 
         Como o corpus é fortemente desbalanceado (~97% de checagens de desinformação), a avaliação
         OOD é feita por padrão com amostragem balanceada por classe. Caso contrário, a acurácia bruta
         seria dominada pela classe majoritária e não mediria generalização de forma justa.
+
+        `strict_labels=True` descarta ratings ambíguos/desconhecidos (ex.: "de olho",
+        "impreciso"), evitando que eles sejam silenciosamente rotulados como fake.
         """
         if not os.path.exists(csv_path):
             print(f"⚠️ Arquivo OOD não encontrado: {csv_path}")
             return [], np.array([])
 
+        fake_terms = ['falso', 'boato', 'fake', 'enganoso', 'distorcido', 'fora de contexto', 'inverídico']
+        real_terms = ['verdadeiro', 'comprovado', 'fato', 'verdade']
+
         records = []
+        unknown_labels = 0
         with open(csv_path, 'r', encoding='utf-8', errors='replace') as f:
             reader = csv.DictReader(f, delimiter=';')
             for row in reader:
@@ -244,10 +258,13 @@ class DatasetHandler:
 
                 rating = str(row.get('rating', '')).lower()
                 # 1 = Fake / Enganoso / Boato; 0 = Fato / Verdadeiro
-                if any(term in rating for term in ['falso', 'boato', 'fake', 'enganoso', 'distorcido', 'fora de contexto', 'inverídico']):
+                if any(term in rating for term in fake_terms):
                     label = 1
-                elif any(term in rating for term in ['verdadeiro', 'comprovado', 'fato', 'verdade']):
+                elif any(term in rating for term in real_terms):
                     label = 0
+                elif strict_labels:
+                    unknown_labels += 1
+                    continue
                 else:
                     label = 1
 
@@ -281,9 +298,10 @@ class DatasetHandler:
 
         texts = [r['text'] for r in records]
         labels = np.array([r['label'] for r in records], dtype=int)
+        skipped = f"; {unknown_labels} rótulos ambíguos ignorados" if unknown_labels else ""
         print(
             f"🌐 Dataset Out-of-Domain (Central dos Fatos) carregado: {len(texts)} amostras "
             f"({np.sum(labels == 1)} Fake, {np.sum(labels == 0)} Real) "
-            f"[{total_before} disponíveis; amostragem {'balanceada' if balance_classes else 'original'}]"
+            f"[{total_before} disponíveis; amostragem {'balanceada' if balance_classes else 'original'}{skipped}]"
         )
         return texts, labels

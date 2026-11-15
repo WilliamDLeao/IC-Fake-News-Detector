@@ -16,6 +16,9 @@ outputs/
 .coverage
 .pytest_cache/
 
+# Dataset externo grande (OOD) - manter apenas localmente
+data/central_de_fatos.csv
+
 # OS / Editor files
 .vscode/
 .idea/

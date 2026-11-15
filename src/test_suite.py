@@ -1,4 +1,7 @@
+import csv
+import os
 import sys
+import tempfile
 import unittest
 import numpy as np
 
@@ -14,6 +17,8 @@ from embedding_generator import EmbeddingGenerator
 from mlp_model import NewsMLPClassifier
 from baseline_model import BaselineModel
 from dataset_handler import DatasetHandler
+from shortcut_audit import ShortcutAuditor, ShortcutFeatureExtractor
+from ood_evaluation import OODEvaluator
 
 class TestFakeNewsDetectorPipeline(unittest.TestCase):
 
@@ -157,6 +162,152 @@ class TestFakeNewsDetectorPipeline(unittest.TestCase):
         # A duplicata exata de mesma classe deve ser removida
         self.assertEqual(len(filtered_s), 4)
         self.assertEqual(len(group_ids), 4)
+
+    def test_09_aggressive_normalization_removes_artifacts(self):
+        """Modo agressivo deve eliminar placeholders e boilerplates que viram atalho"""
+        text = (
+            "SÃO PAULO (Folhapress) - Leia também: matéria relacionada. "
+            "Fonte: Reuters. Foto: Reprodução. Publicidade. "
+            "O valor foi R$ 50.000,00 em 15/05/2021. https://exemplo.com @perfil #tag"
+        )
+        normalizer = NewsNormalizer(aggressive=True)
+        norm = normalizer.normalize_news(text)
+
+        for artifact in ["url", "data", "numero", "valor_monetario", "mencao", "hashtag",
+                         "leia tambem", "fonte", "reuters", "reproducao", "publicidade"]:
+            self.assertNotIn(artifact, norm)
+        self.assertGreater(len(norm), 0)
+
+    def test_10_shortcut_auditor_detects_leakage(self):
+        """O auditor deve detectar quando um metadado separa perfeitamente as classes"""
+        rng = np.random.RandomState(42)
+        n = 120
+        y = np.array([0] * (n // 2) + [1] * (n // 2))
+        # Fake tem textos muito curtos; real, muito longos (atalho de comprimento)
+        texts = [
+            "noticia curta" if label == 1 else ("palavra " * 400) + "noticia longa"
+            for label in y
+        ]
+        order = rng.permutation(n)
+        y, texts = y[order], [texts[i] for i in order]
+        auditor = ShortcutAuditor(include_length=True, threshold=0.60)
+        result = auditor.audit(texts, y, train_idx=np.arange(0, 80), test_idx=np.arange(80, 120))
+
+        self.assertGreater(result["accuracy"], 0.90)
+        self.assertTrue(result["leakage_flag"])
+        self.assertIn(result["severity"], {"alto", "critico"})
+        self.assertIn("accuracy", result)
+
+    def test_11_length_matched_subset_balances_lengths(self):
+        """O pareamento por comprimento deve equilibrar as faixas entre as classes"""
+        base_lengths = [200, 220, 240, 260, 280, 2000, 2200, 2400, 2600, 2800]
+        lengths = base_lengths + base_lengths
+        labels = [1] * len(base_lengths) + [0] * len(base_lengths)
+        selected = ShortcutAuditor.length_matched_indices(
+            lengths, np.array(labels), n_bins=2, n_per_class_per_bin=4, random_state=42
+        )
+        self.assertGreater(len(selected), 0)
+        self.assertEqual(int(np.sum(np.array(labels)[selected] == 0)),
+                         int(np.sum(np.array(labels)[selected] == 1)))
+
+    def test_12_shortcut_feature_extractor_shapes(self):
+        """Extrator deve produzir features com e sem comprimento de forma consistente"""
+        texts = ["texto curto", "um texto bem maior com números 123 e URL"]
+        for include_length in (True, False):
+            X, names = ShortcutFeatureExtractor(include_length=include_length).transform(texts)
+            self.assertEqual(X.shape[0], len(texts))
+            self.assertEqual(X.shape[1], len(names))
+            self.assertEqual(names[0] == "char_len", include_length)
+
+    @staticmethod
+    def _write_ood_csv(path):
+        rows = [
+            {"title": "Boato sobre vacina", "text_news": "Mensagem falsa diz que vacina implanta chip.", "rating": "['boato']", "source_name": "A"},
+            {"title": "Notícia falsa", "text_news": "Texto enganoso circula nas redes sociais.", "rating": "['falso']", "source_name": "B"},
+            {"title": "Fato comprovado", "text_news": "Checagem confirma que o dado é verdadeiro.", "rating": "['verdadeiro']", "source_name": "C"},
+            {"title": "Informação ambígua", "text_news": "Conteúdo com classificação incerta.", "rating": "['de olho']", "source_name": "D"},
+        ]
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(
+                f, delimiter=";",
+                fieldnames=["url", "source_name", "title", "subtitle", "publication_date",
+                            "text_news", "image_link", "video_link", "authors", "categories",
+                            "tags", "obtained_at", "rating"],
+            )
+            writer.writeheader()
+            for row in rows:
+                full = {key: "" for key in writer.fieldnames}
+                full.update(row)
+                writer.writerow(full)
+
+    def test_13_ood_loading_strict_labels(self):
+        """OOD estrito deve ignorar ratings ambíguos em vez de rotulá-los como fake"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ood.csv")
+            self._write_ood_csv(path)
+            texts, labels = DatasetHandler.load_out_of_domain_dataset(
+                path, balance_classes=False, strict_labels=True
+            )
+            self.assertEqual(len(texts), 3)
+            self.assertEqual(int(np.sum(labels == 1)), 2)
+            self.assertEqual(int(np.sum(labels == 0)), 1)
+
+    def test_14_ood_evaluator_runs(self):
+        """O avaliador OOD deve gerar métricas para MLP e baseline sem reajustar o embedding"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ood.csv")
+            self._write_ood_csv(path)
+
+            fake_texts = [
+                "vacina causa efeito colateral segundo boato falso",
+                "mensagem enganosa circula nas redes sociais",
+                "alerta falso diz que remédio cura tudo",
+                "boato inventado se espalha rapidamente",
+                "notícia falsa afirma conspiração sem provas",
+                "texto enganoso distorce os dados oficiais",
+                "corrente falsa promete milagre da saúde",
+                "postagem fake acusa autoridade sem evidência",
+                "rumor falso sobre economia assusta a população",
+                "história inventada vira viral nas redes",
+            ]
+            real_texts = [
+                "checagem confirma informação verdadeira e comprovada",
+                "dado oficial foi confirmado pela autoridade",
+                "estudo científico aponta resultado consistente",
+                "relatório do governo apresenta números verificados",
+                "reportagem ouviu especialistas e confirmou os fatos",
+                "agência oficial publicou nota com dados corretos",
+                "pesquisa comprovada foi revisada por pares",
+                "documento verdadeiro foi obtido e conferido",
+                "fonte oficial confirmou a informação nesta data",
+                "levantamento verificou os dados divulgados",
+            ]
+            train_texts = fake_texts + real_texts
+            train_y = np.array([1] * len(fake_texts) + [0] * len(real_texts))
+            emb_gen = EmbeddingGenerator(method="tfidf_svd", embedding_dim=8)
+            emb_train = emb_gen.fit_transform(train_texts)
+            fp_gen = FingerprintGenerator(hash_sizes=[64])
+            sim_train = fp_gen.generate_simhash_matrix(train_texts, bits=64)
+            X_train = NewsMLPClassifier.concatenate_features(sim_train, emb_train)
+
+            mlp = NewsMLPClassifier(
+                hidden_layer_sizes=(8,), max_iter=20, random_state=42, early_stopping=False
+            )
+            mlp.fit(X_train, train_y, verbose=False)
+            baseline = BaselineModel(model_type="logistic_regression")
+            baseline.fit(train_texts, train_y)
+
+            evaluator = OODEvaluator(
+                normalizer=self.normalizer,
+                fingerprint_generator=fp_gen,
+                embedding_generator=emb_gen,
+                fingerprint_bits=64,
+            )
+            result = evaluator.evaluate(path, mlp, baseline, max_samples=10, length_matched=False)
+            self.assertIsNotNone(result)
+            self.assertIn("accuracy", result["mlp"])
+            self.assertIn("accuracy", result["baseline"])
+            self.assertIn("RELATÓRIO OUT-OF-DOMAIN", OODEvaluator.format_report(result))
 
 if __name__ == "__main__":
     print("=" * 60)

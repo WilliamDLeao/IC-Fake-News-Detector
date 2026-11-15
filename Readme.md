@@ -25,7 +25,7 @@ O projeto é adaptado para o idioma português (PT-BR) com suporte prioritário 
                     ▼                                     ▼
      ┌─────────────────────────────┐       ┌─────────────────────────────┐
      │    FingerprintGenerator     │       │     EmbeddingGenerator      │
-     │   Assinatura SimHash 512b   │       │     Embedding Denso 128d    │
+     │    Assinatura SimHash 64b   │       │     Embedding Denso 128d    │
      │      [0.0, 1.0, 1.0, ...]   │       │     [0.34, -0.12, 0.88...]  │
      └──────────────┬──────────────┘       └──────────────┬──────────────┘
                     │                                     │
@@ -33,7 +33,7 @@ O projeto é adaptado para o idioma português (PT-BR) com suporte prioritário 
                                        │ (Concatenação np.hstack)
                                        ▼
                         ┌──────────────────────────────┐
-                        │  Vetor Combinado (640 dims)  │
+                         │  Vetor Combinado (192 dims)  │
                         └──────────────┬───────────────┘
                                        │
                                        ▼
@@ -72,6 +72,7 @@ Fake-News-Detector/
 │   ├── dataset_handler.py      # Deduplicação, agrupamento e split sem vazamento
 │   ├── baseline_model.py       # Baseline TF-IDF + Regressão Logística / Naive Bayes
 │   ├── mlp_model.py            # Concatenação de features e rede neural MLP
+│   ├── shortcut_audit.py       # Classificador "só de atalhos" (metadados/artefatos)
 │   ├── main.py                 # Pipeline principal de execução e treinamento
 │   ├── test_suite.py           # Bateria de testes unitários e de integração
 │   └── constant.py             # Configurações globais (bits, limiares e % de dados)
@@ -93,10 +94,12 @@ Responsável pela limpeza e padronização das notícias em português, de forma
   - `DATA` (`dd/mm/aaaa` e `12 de janeiro de 2021`)
   - `NUMERO` (demais números)
 
+No modo `aggressive=True` (padrão do pipeline), esses placeholders são **removidos** em vez de mantidos, junto com boilerplates de engajamento, para que a frequência dos próprios placeholders não se torne atalho. Veja `NORMALIZACAO_AGRESSIVA` em `constant.py`.
+
 ### 2. `FingerprintGenerator` (`fingerprintgenerator.py`)
 - Divide o texto em $n$-gramas de 4 caracteres.
 - Gera hashes criptográficos combinados com SHA-512.
-- Produz a **assinatura binária SimHash** como um vetor NumPy contendo valores `0.0` e `1.0` (padrão: 512 dimensões).
+- Produz a **assinatura binária SimHash** como um vetor NumPy contendo valores `0.0` e `1.0` (padrão do pipeline: 64 dimensões, ajustável via `FINGERPRINT_BITS`).
 
 ### 3. `EmbeddingGenerator` (`embedding_generator.py`)
 - Extrai representações semânticas contínuas.
@@ -115,7 +118,15 @@ Responsável pela limpeza e padronização das notícias em português, de forma
 - Métricas completas com **Intervalo de Confiança 95%** (aproximação normal/Wilson).
 - Serve de referência para verificar se a representação híbrida (SimHash + Embedding + MLP) agrega ganho real.
 
-### 6. `NewsMLPClassifier` (`mlp_model.py`)
+### 6. `ShortcutAuditor` (`shortcut_audit.py`)
+Diagnostica **vazamento de estilo/origem** treinando um classificador que **não vê o conteúdo lexical** — apenas pistas que deveriam ser neutras entre as classes:
+- **Metadados/atalhos** (`include_length=True`): comprimento, nº de tokens, pontuação, caixa alta, dígitos, URLs, boilerplates, nomes de veículos. Mede o vazamento total, incluindo o confundidor de **comprimento**.
+- **Artefatos** (`include_length=False`): as mesmas pistas normalizadas por token, sem contagens absolutas. Mede o que sobrou de fonte/formatação **após** a normalização e deve cair perto de 50%.
+- **Severidade automática** (`baixo`/`moderado`/`alto`/`crítico`), ranking das pistas mais discriminativas e comando `length_matched_indices()` para uma avaliação com distribuições de comprimento pareadas.
+
+O `NewsNormalizer` aceita `aggressive=True`, que remove os placeholders (`DATA`, `NUMERO`...), boilerplates e chamadas de engajamento em vez de mantê-los como tokens — evitando que a frequência dos próprios placeholders vire atalho.
+
+### 7. `NewsMLPClassifier` (`mlp_model.py`)
 - **Concatenação**: Une a assinatura binária com o embedding denso:
   $$\mathbf{x}_{\text{final}} = [\mathbf{v}_{\text{simhash}} \mathbin{\Vert} \mathbf{v}_{\text{embedding}}]$$
 - **Classificador MLP**: Rede Perceptron Multicamadas configurável (camadas padrão `(128, 64)` com ativação `ReLU` e otimizador `Adam`).
@@ -193,6 +204,27 @@ python src/main.py
 
 ---
 
+## 🕵️ Diagnóstico e Prevenção de Atalhos
+
+O pipeline agora separa explicitamente **o que é veracidade** do **que é estilo/origem**:
+
+1. **Antes/depois da normalização** — o `ShortcutAuditor` treina um classificador só com artefatos (sem conteúdo e sem contagem de comprimento). A acurácia deve cair para perto de 50% depois da higienização; caso contrário, ainda há marcas de fonte exploráveis.
+2. **Vazamento de comprimento** — um segundo auditor inclui tamanho/contagem de tokens. Ele costuma permanecer alto porque fake e real têm tamanhos muito diferentes. Isso **não é removível por pré-processamento de texto**: é um confundidor do dataset.
+3. **Avaliação com comprimento pareado** — um subconjunto de teste é selecionado com as mesmas faixas de comprimento para fake e real (`ShortcutAuditor.length_matched_indices`). A acurácia nesse subconjunto é a estimativa mais honesta de desempenho **por conteúdo**.
+
+Controles em `constant.py`:
+
+```python
+NORMALIZACAO_AGRESSIVA = True          # remove placeholders/boilerplates em vez de tokenizar
+EXECUTAR_AUDITORIA_ATALHOS = True      # roda o classificador "só de atalhos"
+LIMIAR_ATALHO = 0.60                   # acima disso o vazamento é sinalizado
+AVALIACAO_COMPRIMENTO_PARCEADO = True  # avalia em faixas de comprimento equivalentes
+```
+
+O relatório completo é salvo em `outputs/shortcut_audit_report.txt`.
+
+---
+
 ## 📊 Configurações (`constant.py`)
 
 No arquivo `constant.py`, você pode ajustar a porcentagem da base, o tamanho em bits da fingerprint SimHash e os limiares de agrupamento:
@@ -202,7 +234,7 @@ No arquivo `constant.py`, você pode ajustar a porcentagem da base, o tamanho em
 PORCENTAGEM_ANALISADA = 100  # 100% da base (use 10 para 10%)
 
 # Tamanho padrão das fingerprints SimHash em bits
-FINGERPRINT_BITS = 512
+FINGERPRINT_BITS = 64
 
 # Distância de Hamming normalizada para quase-duplicatas
 TAU_HAMMING_THRESHOLD = 0.05
@@ -222,9 +254,9 @@ from mlp_model import NewsMLPClassifier
 normalizer = NewsNormalizer()
 texts_norm = [normalizer.normalize_news(t) for t in raw_texts]
 
-# 2. Gerar vetor binário SimHash (512 bits)
-fp_gen = FingerprintGenerator(hash_sizes=[512])
-simhash_feats = fp_gen.generate_simhash_matrix(texts_norm, bits=512)
+# 2. Gerar vetor binário SimHash (64 bits)
+fp_gen = FingerprintGenerator(hash_sizes=[64])
+simhash_feats = fp_gen.generate_simhash_matrix(texts_norm, bits=64)
 
 # 3. Gerar embedding denso (128 dimensões) — ajuste apenas no treino
 emb_gen = EmbeddingGenerator(method="tfidf_svd", embedding_dim=128)
@@ -246,22 +278,46 @@ mlp.print_metrics_dashboard(metrics)
 
 ## 📊 Resultados da Execução Completa (Fake.br, 7.200 notícias)
 
-Protocolo: SimHash 512 bits + LSA 128 dims + MLP (128, 64), divisão 80/20 com `StratifiedGroupKFold`, deduplicação exata e agrupamento de quase-duplicatas/pares alinhados (vazamento zero).
+Protocolo: normalização agressiva (label-blind) + SimHash 64 bits + LSA 128 dims + MLP (128, 64), divisão 80/20 com `StratifiedGroupKFold`, deduplicação exata e agrupamento de quase-duplicatas/pares alinhados (vazamento zero).
 
 | Métrica | MLP híbrida | Baseline TF-IDF + LogReg |
 |---|---:|---:|
-| Acurácia (IC 95%) | 93,26% [91,87; 94,58] | **97,15%** [96,29; 98,01] |
-| F1-Score (Weighted) | 0,9326 | **0,9715** |
-| ROC-AUC | 0,9817 | **0,9941** |
-| MCC | 0,8652 | — |
-| Acurácia OOD (Central dos Fatos, 680 balanceadas) | 58,97% ± 3,70 | — |
+| Acurácia (IC 95%) | 95,55% [94,44; 96,53] | **96,18%** ± 1,00 |
+| F1-Score (Weighted) | 0,9555 | **0,9618** |
+| ROC-AUC | 0,9903 | **0,9936** |
+| MCC | 0,9111 | — |
 
-- **Controle de vazamento:** 2 duplicatas exatas removidas, 21 pares de quase-duplicatas agrupados, 3.579 grupos, 0 grupos compartilhados entre treino e teste.
-- **Sobreajuste:** melhor `val_loss` na época 3, early stopping na época 11, gap treino/teste de 5,11 p.p.
-- **Achado principal:** sob um protocolo sem vazamento, o baseline clássico supera a proposta híbrida em 3,89 p.p.; a generalização fora do domínio cai para 58,97%.
-- **Auditoria de fonte:** os termos mais discriminativos do baseline ainda incluem pistas de estilo/editoria (`leia também`, `hoje NUMERO`, `ontem NUMERO`, dias da semana) e de tema (nomes de políticos), indicando viés residual de fonte.
+### 🕵️ Auditoria de atalhos
 
-Os gráficos são salvos em `outputs/plots/` (`learning_loss_curve.png`, `confusion_matrix.png`, `roc_and_pr_curves.png`, `metrics_summary_barchart.png`, `full_evaluation_dashboard.png`).
+| Classificador "só de atalhos" | Acurácia | ROC-AUC | Risco |
+|---|---:|---:|---|
+| Artefatos **antes** da normalização | 87,07% | 0,9302 | crítico |
+| Artefatos **depois** da normalização | 57,33% | 0,6062 | moderado |
+| Metadados **+ comprimento** | 95,97% | 0,9897 | crítico |
+
+- **Vazamento de comprimento:** real ≈ 6.675 caracteres vs. fake ≈ 1.124 (mediana 5.581 vs. 956). Esse é o atalho dominante e não é removível por pré-processamento de texto.
+- **Avaliação com comprimento pareado** (322 amostras de teste, mesmas faixas de tamanho): MLP **85,09%** (F1 0,8509) e baseline **83,85%** (F1 0,8384). A queda de ~10,5 p.p. em relação ao teste global quantifica o quanto o desempenho aparente dependia do tamanho.
+- **Controle de vazamento:** 2 duplicatas exatas removidas, 135 pares de quase-duplicatas agrupados, 3.465 grupos, 0 grupos compartilhados entre treino e teste.
+- **Sobreajuste:** melhor `val_loss` na época 7, early stopping na época 15, gap treino/teste de 3,89 p.p.
+- **Achado principal:** após higienizar artefatos, o classificador só de atalhos cai de 87,07% para 57,33%; porém o comprimento ainda permite ~96%. Portanto, resultados de Fake.br devem ser reportados também no protocolo de comprimento pareado.
+
+### 🌐 Avaliação Out-of-Domain (Central dos Fatos)
+
+Protocolo: corpus externo com **rotulagem estrita** (ratings ambíguos como "de olho" e "impreciso" são descartados, não mapeados para fake). Nenhum vocabulário, embedding ou limiar é reajustado no domínio externo.
+
+| Métrica (OOD) | MLP híbrida | Baseline TF-IDF + LogReg |
+|---|---:|---:|
+| Acurácia global (n=680, 340/340) | 62,21% | **66,62%** |
+| F1-Score | 0,6088 | **0,6567** |
+| ROC-AUC | 0,7062 | **0,7478** |
+| Comprimento pareado (n=500) — Acurácia | 57,60% | **60,80%** |
+| Comprimento pareado (n=500) — F1 | 0,5643 | **0,5972** |
+
+- **Queda de generalização:** 95,55% (in-domain) → 62,21% (OOD), ou **+33,35 p.p.** de erro. A queda é esperada em fake news por mudança de domínio/tempo e mostra que o desempenho in-domain não transfere diretamente.
+- **Comprimento pareado OOD:** cai para 57,60% (MLP) e 60,80% (baseline), confirmando que parte do sinal aprendido é específica do Fake.br.
+- **Baseline vence a MLP no domínio externo:** o TF-IDF + LogReg generaliza melhor que a representação híbrida (SimHash + LSA) quando o vocabulário muda.
+
+Os gráficos são salvos em `outputs/plots/` (`learning_loss_curve.png`, `confusion_matrix.png`, `roc_and_pr_curves.png`, `metrics_summary_barchart.png`, `full_evaluation_dashboard.png`), o relatório de atalhos em `outputs/shortcut_audit_report.txt` e o relatório OOD em `outputs/ood_report.txt`.
 
 ---
 

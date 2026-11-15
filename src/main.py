@@ -9,13 +9,26 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     except Exception:
         pass
 
-from constant import PORCENTAGEM_ANALISADA, FINGERPRINT_BITS, TAU_HAMMING_THRESHOLD
+from constant import (
+    PORCENTAGEM_ANALISADA,
+    FINGERPRINT_BITS,
+    TAU_HAMMING_THRESHOLD,
+    NORMALIZACAO_AGRESSIVA,
+    EXECUTAR_AUDITORIA_ATALHOS,
+    LIMIAR_ATALHO,
+    AVALIACAO_COMPRIMENTO_PARCEADO,
+    EXECUTAR_AVALIACAO_OOD,
+    MAX_AMOSTRAS_OOD,
+    OOD_ROTULOS_ESTRITOS,
+)
 from dataset_handler import DatasetHandler
 from news_normalizer import NewsNormalizer
 from fingerprintgenerator import FingerprintGenerator
 from embedding_generator import EmbeddingGenerator
 from baseline_model import BaselineModel
 from mlp_model import NewsMLPClassifier
+from shortcut_audit import ShortcutAuditor
+from ood_evaluation import OODEvaluator
 
 def main():
     print("=" * 75)
@@ -56,10 +69,10 @@ def main():
     # 2. Normalização Rigorosa e Cega à Classe (Prevenção de Viés de Fonte)
     # ---------------------------------------------------------
     print("\n🔄 [1/6] Normalizando textos com NewsNormalizer (label-blind / sem artefatos de veículos)...")
-    normalizer = NewsNormalizer()
+    normalizer = NewsNormalizer(aggressive=NORMALIZACAO_AGRESSIVA)
     raw_texts = [s['text'] for s in samples]
     normalized_texts = [normalizer.normalize_news(t) for t in raw_texts]
-    print(f"✅ {len(normalized_texts)} textos normalizados.")
+    print(f"✅ {len(normalized_texts)} textos normalizados (modo agressivo: {NORMALIZACAO_AGRESSIVA}).")
 
     # ---------------------------------------------------------
     # 3. Geração das Assinaturas SimHash
@@ -88,6 +101,53 @@ def main():
 
     simhash_train = filtered_simhash[train_idx]
     simhash_test = filtered_simhash[test_idx]
+
+    # ---------------------------------------------------------
+    # 4b. Auditoria de Atalhos (metadados/artefatos, sem conteúdo)
+    # ---------------------------------------------------------
+    y_filtered = np.array([s['label'] for s in filtered_samples], dtype=int)
+    raw_filtered_texts = [s['text'] for s in filtered_samples]
+
+    if EXECUTAR_AUDITORIA_ATALHOS:
+        print("\n🕵️ [3b/6] Auditoria de atalhos (classificador só com metadados/artefatos)...")
+        artifact_auditor = ShortcutAuditor(include_length=False, threshold=LIMIAR_ATALHO)
+        metadata_auditor = ShortcutAuditor(include_length=True, threshold=LIMIAR_ATALHO)
+
+        raw_artifact = artifact_auditor.audit(raw_filtered_texts, y_filtered, train_idx, test_idx)
+        norm_artifact = artifact_auditor.audit(filtered_norm_texts, y_filtered, train_idx, test_idx)
+        metadata_audit = metadata_auditor.audit(raw_filtered_texts, y_filtered, train_idx, test_idx)
+
+        print(artifact_auditor.format_report(
+            raw_artifact, title="ANTES da normalização (artefatos, sem comprimento)"
+        ))
+        print(artifact_auditor.format_report(
+            norm_artifact, title="DEPOIS da normalização (artefatos, sem comprimento)"
+        ))
+        print(metadata_auditor.format_report(
+            metadata_audit, title="VAZAMENTO DE COMPRIMENTO (metadados + tamanho)"
+        ))
+        print(
+            "ℹ️  O comprimento não é removível por pré-processamento de texto; porque fake e real "
+            "têm tamanhos muito distintos, use a avaliação com comprimento pareado abaixo para "
+            "medir desempenho baseado em conteúdo."
+        )
+
+        try:
+            report_path = os.path.join(project_root, "outputs", "shortcut_audit_report.txt")
+            os.makedirs(os.path.dirname(report_path), exist_ok=True)
+            with open(report_path, "w", encoding="utf-8") as fh:
+                fh.write(artifact_auditor.format_report(
+                    raw_artifact, title="ANTES da normalização (artefatos, sem comprimento)"
+                ) + "\n\n")
+                fh.write(artifact_auditor.format_report(
+                    norm_artifact, title="DEPOIS da normalização (artefatos, sem comprimento)"
+                ) + "\n\n")
+                fh.write(metadata_auditor.format_report(
+                    metadata_audit, title="VAZAMENTO DE COMPRIMENTO (metadados + tamanho)"
+                ) + "\n")
+            print(f"💾 Relatório de atalhos salvo em: {report_path}")
+        except Exception as exc:
+            print(f"⚠️ Não foi possível salvar o relatório de atalhos: {exc}")
 
     # ---------------------------------------------------------
     # 5. Geração de Embeddings (Ajuste estritamente no Treino para evitar vazamento)
@@ -146,24 +206,76 @@ def main():
         os.path.join("..", "data", "central_de_fatos.csv"),
         "central_de_fatos.csv"
     ]
-    central_path = None
-    for cand in central_candidates:
-        if os.path.exists(cand):
-            central_path = cand
-            break
+    central_path = next((c for c in central_candidates if os.path.exists(c)), None)
 
     ood_metrics = None
-    if central_path:
-        print(f"\n🌐 Avaliando Generalização Fora do Domínio (OOD) com Central dos Fatos...")
-        ood_texts, ood_labels = DatasetHandler.load_out_of_domain_dataset(central_path, max_samples=1500, random_state=42)
-        if len(ood_texts) > 0 and len(np.unique(ood_labels)) > 1:
-            ood_norm_texts = [normalizer.normalize_news(t) for t in ood_texts]
-            ood_simhash = fp_gen.generate_simhash_matrix(ood_norm_texts, bits=FINGERPRINT_BITS)
-            ood_emb = emb_gen.transform(ood_norm_texts)
-            X_ood = NewsMLPClassifier.concatenate_features(ood_simhash, ood_emb)
+    ood_result = None
+    if EXECUTAR_AVALIACAO_OOD:
+        if not central_path:
+            print(
+                "\n⚠️ Avaliação OOD não executada: coloque o arquivo em "
+                "data/central_de_fatos.csv ou reative-o com: "
+                "git checkout 3b7f3b5 -- data/central_de_fatos.csv"
+            )
+        else:
+            print("\n🌐 Avaliando Generalização Fora do Domínio (OOD) — MLP e baseline...")
+            ood_evaluator = OODEvaluator(
+                normalizer=normalizer,
+                fingerprint_generator=fp_gen,
+                embedding_generator=emb_gen,
+                fingerprint_bits=FINGERPRINT_BITS,
+            )
+            ood_result = ood_evaluator.evaluate(
+                central_path,
+                mlp,
+                baseline,
+                max_samples=MAX_AMOSTRAS_OOD,
+                balance_classes=True,
+                length_matched=True,
+                strict_labels=OOD_ROTULOS_ESTRITOS,
+                random_state=42,
+            )
+            if ood_result is not None:
+                ood_metrics = ood_result["mlp"]
+                print(OODEvaluator.format_report(ood_result))
+                report_path = os.path.join(project_root, "outputs", "ood_report.txt")
+                OODEvaluator.save_report(ood_result, report_path)
+                print(f"💾 Relatório OOD salvo em: {report_path}")
 
-            ood_metrics = mlp.compute_detailed_metrics(X_ood, ood_labels)
-            print(f"✅ Avaliação OOD concluída. Acurácia OOD: {ood_metrics['accuracy'] * 100:.2f}% (F1-Score: {ood_metrics['f1_score_weighted']:.4f})")
+    # ---------------------------------------------------------
+    # 8b. Avaliação com Comprimento Pareado (remove o atalho de tamanho)
+    # ---------------------------------------------------------
+    length_matched_metrics = None
+    length_matched_baseline = None
+    if AVALIACAO_COMPRIMENTO_PARCEADO:
+        lengths_test = np.array([len(filtered_samples[i]['text']) for i in test_idx], dtype=float)
+        matched_local = ShortcutAuditor.length_matched_indices(
+            lengths_test, y_test, n_bins=5, n_per_class_per_bin=None, random_state=42
+        )
+
+        if len(matched_local) >= 40 and len(np.unique(y_test[matched_local])) == 2:
+            print("\n📏 Avaliação com comprimento pareado (fake/real com mesma faixa de tamanho)...")
+            X_test_matched = X_test[matched_local]
+            y_test_matched = y_test[matched_local]
+            norm_test_matched = [norm_test[pos] for pos in matched_local]
+
+            length_matched_metrics = mlp.compute_detailed_metrics(X_test_matched, y_test_matched)
+            length_matched_baseline = baseline.evaluate(norm_test_matched, y_test_matched)
+
+            print(
+                f"   MLP híbrida:        Acurácia {length_matched_metrics['accuracy'] * 100:.2f}% "
+                f"(F1 {length_matched_metrics['f1_score_weighted']:.4f}) em {len(y_test_matched)} amostras"
+            )
+            print(
+                f"   Baseline TF-IDF:    Acurácia {length_matched_baseline['accuracy'] * 100:.2f}% "
+                f"(F1 {length_matched_baseline['f1_score_weighted']:.4f})"
+            )
+            print(
+                "   ℹ️ Esta é a estimativa mais honesta de desempenho por conteúdo: fake e real "
+                "possuem distribuições de comprimento equivalentes neste subconjunto."
+            )
+        else:
+            print("\n⚠️ Subconjunto de comprimento pareado insuficiente para avaliação.")
 
     # ---------------------------------------------------------
     # 9. Exibição do Dashboard e Salvamento de Gráficos

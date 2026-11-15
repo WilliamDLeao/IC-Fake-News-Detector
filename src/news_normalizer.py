@@ -8,7 +8,14 @@ class NewsNormalizer:
     removendo artefatos de fonte, assinaturas de veículos/agências, créditos de foto e padrões editoriais
     que causariam vazamento de dados (data leakage) e fariam o modelo detectar a 'origem' em vez de veracidade.
     """
-    def __init__(self):
+    def __init__(self, aggressive: bool = False):
+        """
+        :param aggressive: quando True, remove completamente placeholders de entidades
+            (URL, DATA, NUMERO...) e boilerplates editoriais, em vez de substituí-los por
+            tokens. Isso impede que a frequência dos próprios placeholders vire atalho.
+        """
+        self.aggressive = aggressive
+
         # 1. Padrões de cabeçalhos de agências, datelines e expedientes jornalísticos
         self.dateline_patterns = [
             # Cidades/Estados comuns em cabeçalhos de notícias (ex: "SÃO PAULO (Reuters) -", "BRASÍLIA, DF -", "RIO -")
@@ -56,6 +63,22 @@ class NewsNormalizer:
             r'^\s*(?:[eé]\s+)?#(?:fato|fake|boato)\b[:\s\-–—]*',
         ]
 
+        # 3b. Boilerplates e chamadas de engajamento (aplicados no modo agressivo)
+        self.aggressive_patterns = [
+            r'(?:leia|veja)\s+(?:mais|tamb[eé]m)\b[^\.\n]*',
+            r'saiba\s+mais\b[^\.\n]*',
+            r'clique\s+(?:aqui|para)\b[^\.\n]*',
+            r'assista(?:\s+ao)?\s+(?:v[ií]deo|reportagem)\b[^\.\n]*',
+            r'ou[cç]a(?:\s+ao)?\s+(?:[aá]udio|podcast)\b[^\.\n]*',
+            r'continua\s+(?:ap[oó]s|depois)\s+(?:a\s+)?publicidade\b[^\.\n]*',
+            r'\bpublicidade\b',
+            r'\bpor\s+reda[cç][aã]o\b',
+            r'\bda\s+reda[cç][aã]o\b',
+            r'\bfonte\s*:[^\.\n]*',
+            r'<[^>]{1,80}>',              # tags HTML residuais
+            r'[\u200b-\u200f\u2060\ufeff]',  # caracteres invisíveis / zero-width
+        ]
+
         # 4. Entidades normativas padronizadas
         self.entity_patterns = {
             'url': r'https?://\S+|www\.\S+',
@@ -69,17 +92,23 @@ class NewsNormalizer:
             'number': r'\b\d+(?:[.,]\d+)*\b'
         }
 
-    def normalize_news(self, text: str, is_true_news: bool = None) -> str:
+    def normalize_news(self, text: str, is_true_news: bool = None, aggressive: bool = None) -> str:
         """
         Normaliza o texto de forma agnóstica à classe (label-blind).
         O argumento `is_true_news` é mantido para compatibilidade, mas propositalmente ignorado,
         garantindo higienização simétrica sem criar assimetrias artificiais entre classes.
+
+        `aggressive=True` remove os placeholders de entidade e boilerplates em vez de
+        mantê-los como tokens, evitando que a frequência dos próprios placeholders
+        (ex.: "numero", "data") se torne um atalho estatístico.
         """
         if not isinstance(text, str):
             return ""
+        use_aggressive = self.aggressive if aggressive is None else aggressive
 
-        # Remove BOM se presente
+        # Remove BOM / caracteres invisíveis se presentes
         text = text.lstrip('\ufeff')
+        text = re.sub(r'[\u200b-\u200f\u2060\ufeff]', '', text)
 
         # ETAPA 1: Remoção de datelines de agências no início do texto
         for pattern in self.dateline_patterns:
@@ -93,16 +122,25 @@ class NewsNormalizer:
         for pattern in self.editorial_patterns:
             text = re.sub(pattern, ' ', text, flags=re.IGNORECASE | re.MULTILINE)
 
+        if use_aggressive:
+            for pattern in self.aggressive_patterns:
+                text = re.sub(pattern, ' ', text, flags=re.IGNORECASE | re.MULTILINE)
+
         # ETAPA 4: Normalização de entidades
-        text = re.sub(self.entity_patterns['url'], ' URL ', text)
-        text = re.sub(self.entity_patterns['email'], ' EMAIL ', text)
-        text = re.sub(self.entity_patterns['mention'], ' MENCAO ', text)
-        text = re.sub(self.entity_patterns['hashtag'], ' HASHTAG ', text)
-        text = re.sub(self.entity_patterns['phone'], ' TELEFONE ', text)
-        text = re.sub(self.entity_patterns['currency'], ' VALOR_MONETARIO ', text, flags=re.IGNORECASE)
-        text = re.sub(self.entity_patterns['date_textual'], ' DATA ', text, flags=re.IGNORECASE)
-        text = re.sub(self.entity_patterns['date_numeric'], ' DATA ', text)
-        text = re.sub(self.entity_patterns['number'], ' NUMERO ', text)
+        entity_sequence = [
+            ('url', ' URL ', 0),
+            ('email', ' EMAIL ', 0),
+            ('mention', ' MENCAO ', 0),
+            ('hashtag', ' HASHTAG ', 0),
+            ('phone', ' TELEFONE ', 0),
+            ('currency', ' VALOR_MONETARIO ', re.IGNORECASE),
+            ('date_textual', ' DATA ', re.IGNORECASE),
+            ('date_numeric', ' DATA ', 0),
+            ('number', ' NUMERO ', 0),
+        ]
+        for key, token, flags in entity_sequence:
+            replacement = ' ' if use_aggressive else token
+            text = re.sub(self.entity_patterns[key], replacement, text, flags=flags)
 
         # ETAPA 5: Limpeza estrutural final
         text = re.sub(r'[^\w\s]', ' ', text)  # Remove pontuações e caracteres especiais

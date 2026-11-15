@@ -39,11 +39,11 @@ wdsbleao@gmail.com}
 \maketitle
 
 \begin{abstract}
-Este trabalho avalia uma abordagem híbrida para detecção automática de \textit{fake news} em português brasileiro que combina \textit{fingerprints} binários SimHash, \textit{embeddings} latentes obtidos por TF-IDF e SVD truncado e uma rede neural MLP. O protocolo experimental controla explicitamente o vazamento de dados: duplicatas exatas são removidas, pares alinhados e quase-duplicatas lexicais são agrupados, e a divisão treino/teste é feita com \texttt{StratifiedGroupKFold} (vazamento zero). No corpus Fake.Br (7.200 notícias), o modelo alcançou 93,26\% de acurácia no teste (IC 95\%: 91,87--94,58\%), F1 ponderado de 0,9326 e ROC-AUC de 0,9817. Entretanto, um \textit{baseline} TF-IDF com regressão logística obteve 97,15\% (IC 95\%: 96,29--98,01\%), superando a proposta híbrida. Na avaliação fora do domínio, com amostra balanceada do repositório Central dos Fatos, a acurácia caiu para 58,97\%. Os resultados indicam que, sob um protocolo sem vazamento, a representação híbrida não supera o \textit{baseline} clássico e que a generalização para outros veículos e períodos permanece limitada, reforçando a necessidade de \textit{baselines} fortes e de validação externa em estudos de detecção de desinformação.
+Este trabalho avalia uma abordagem híbrida para detecção automática de \textit{fake news} em português brasileiro que combina \textit{fingerprints} binários SimHash de 64 bits, \textit{embeddings} latentes obtidos por TF-IDF e SVD truncado e uma rede neural MLP. O protocolo experimental controla explicitamente o vazamento de dados e o viés de fonte: duplicatas exatas são removidas, pares alinhados e quase-duplicatas lexicais são agrupados, a normalização é cega à classe e a divisão treino/teste é estratificada por rótulo e por fonte com \texttt{StratifiedGroupKFold} (vazamento zero). O treino combina 14.400 notícias do Fake.Br e do FakeRecogna, com 3.600 exemplos de cada classe por corpus. No teste, o modelo alcançou 92,53\% de acurácia (IC 95\%: 91,53--93,51\%), F1 ponderado de 0,9253, ROC-AUC de 0,9803 e MCC de 0,8507. Um \textit{baseline} TF-IDF com regressão logística obteve 94,27\% $\pm$ 0,85 e superou a proposta híbrida. O desempenho foi de 94,72\% no Fake.Br e 90,35\% no FakeRecogna; sob comprimento pareado, caiu para 80,45\% e 89,59\%, respectivamente (90,41\% no global). Na avaliação fora do domínio, com 680 checagens do Central dos Fatos, a acurácia foi de 73,68\% (F1 de 0,7339), contra 75,59\% do \textit{baseline}; com comprimento pareado, caiu para 68,60\%. A melhora em relação à execução anterior (62,21\%) é associada ao conjunto de mudanças, não a uma ablação controlada. Os resultados indicam que a representação híbrida não supera o \textit{baseline} clássico e que viés de fonte e comprimento ainda limitam a generalização.
 \end{abstract}
 
 \begin{IEEEkeywords}
-simHash, grafos, fingerprint, fake news, notícias, embeddings, redes neurais
+simHash, grafos, fingerprint, fake news, notícias, embeddings, redes neurais, viés de fonte
 \end{IEEEkeywords}
 
 \section{Introdução}
@@ -58,7 +58,7 @@ Embora o SimHash seja eficiente para capturar similaridades estruturais e lexica
 
 \textbf{Delimitação do problema.} Duas tarefas frequentemente confundidas precisam ser separadas. A \emph{detecção de desinformação} é uma tarefa de classificação: dado um texto $x$, estimar se o conteúdo é verdadeiro ou desinformativo ($y \in \{0,1\}$), o que depende da correspondência entre a alegação e os fatos. A \emph{identificação de textos semelhantes} (detecção de quase-duplicatas ou \textit{claim matching} \citep{shaar2020}) é uma tarefa de comparação e recuperação: dado $x$, localizar textos já conhecidos com conteúdo equivalente, sem emitir juízo de veracidade. Similaridade não implica mesmo veredito. O próprio corpus adotado neste trabalho ilustra isso: cada notícia falsa é pareada com uma notícia verdadeira escolhida por maior similaridade lexical \citep{monteiro2018}, de modo que textos muito semelhantes têm rótulos opostos por construção. Inversamente, uma mesma desinformação pode ser reescrita de formas lexicalmente distantes. Este trabalho tem como objetivo central a primeira tarefa. A segunda é tratada apenas como ferramenta auxiliar, em dois usos: (i) identificar duplicatas e quase-duplicatas para construir partições de treino e teste sem sobreposição (Seção~\ref{sec:particao}); e (ii) servir de \textit{baseline} de similaridade, para medir quanto do desempenho se deve à mera proximidade com exemplos já vistos (Seção~\ref{sec:avaliacao}).
 
-Assim, este artigo propõe o desenvolvimento de um classificador de veracidade que adotará uma abordagem híbrida. A partir da normalização de um conjunto de notícias rotuladas como verdadeiras ou falsas, o sistema utilizará o algoritmo SimHash para gerar assinaturas digitais (fingerprints), transformando o conteúdo bruto em representações binárias que preservam padrões de escrita e estrutura \citep{sadowski2007}. Essas informações, combinadas a embeddings semânticos, serão empregadas para treinar redes neurais MLP (Multilayer Perceptron), possibilitando que o sistema aprenda a diferenciar notícias verdadeiras de falsas. A Distância de Hamming \citep{hamming1950} será utilizada como métrica auxiliar de similaridade entre fingerprints, nos dois usos descritos acima, e não como critério de veracidade. Ela foi escolhida por ser a métrica nativa para comparação entre vetores binários de tamanho fixo, como os fingerprints gerados pelo SimHash: seu cálculo se reduz a uma operação XOR bit a bit seguida da contagem de bits divergentes, o que é computacionalmente muito mais barato do que métricas voltadas a vetores contínuos, como a similaridade de cosseno. Diante desse cenário, este trabalho tem como objetivo propor e avaliar uma abordagem híbrida de detecção de fake news, combinando fingerprints textuais, embeddings e redes neurais MLP, com um protocolo de avaliação que impede o vazamento de duplicatas, quase-duplicatas e pares alinhados entre treino e teste.
+Assim, este artigo propõe o desenvolvimento de um classificador de veracidade que adotará uma abordagem híbrida. A partir da normalização de um conjunto de notícias rotuladas como verdadeiras ou falsas, o sistema utilizará o algoritmo SimHash para gerar assinaturas digitais (fingerprints), transformando o conteúdo bruto em representações binárias que preservam padrões de escrita e estrutura \citep{sadowski2007}. Essas informações, combinadas a embeddings semânticos, serão empregadas para treinar redes neurais MLP (Multilayer Perceptron), possibilitando que o sistema aprenda a diferenciar notícias verdadeiras de falsas. A Distância de Hamming \citep{hamming1950} será utilizada como métrica auxiliar de similaridade entre fingerprints, nos dois usos descritos acima, e não como critério de veracidade. Ela foi escolhida por ser a métrica nativa para comparação entre vetores binários de tamanho fixo, como os fingerprints gerados pelo SimHash: seu cálculo se reduz a uma operação XOR bit a bit seguida da contagem de bits divergentes, o que é computacionalmente muito mais barato do que métricas voltadas a vetores contínuos, como a similaridade de cosseno. Diante desse cenário, este trabalho tem como objetivo propor e avaliar uma abordagem híbrida de detecção de fake news, combinando fingerprints textuais, embeddings e redes neurais MLP, com um protocolo de avaliação que impede o vazamento de duplicatas, quase-duplicatas e pares alinhados entre treino e teste. Para reduzir a dependência de uma única origem editorial, o treino combina o Fake.Br com o FakeRecogna, aplica normalização cega à classe, equilibra a contribuição de cada fonte e reporta o desempenho separadamente por corpus e sob comprimento pareado.
 
 A aplicação deste método traz benefícios práticos na triagem de grandes volumes de texto, oferecendo uma alternativa automatizada para priorizar conteúdos suspeitos para revisão humana, sem substituir o trabalho de checagem. Além disso, a combinação de técnicas como o SimHash com redes neurais permite que o processamento seja rápido, viabilizando a análise de múltiplos textos de forma eficiente e auxiliando na organização de bases de dados voltadas à checagem de fatos.
 
@@ -83,12 +83,14 @@ Além dessas três frentes, um aspecto metodológico merece destaque: a avaliaç
 
 Esta seção descreve, de forma reprodutível, a metodologia computacional adotada para a construção e avaliação da abordagem híbrida de detecção de fake news proposta, com a implementação dos algoritmos em Python. A ordem das etapas é: descrição dos dados e rotulagem (Seções~\ref{sec:base} e~\ref{sec:rotulagem}), normalização (Seção~\ref{sec:prepro}), construção de grupos de textos semelhantes e divisão dos dados (Seção~\ref{sec:particao}) e, somente então, geração das representações e treinamento. Fixar a divisão antes de qualquer ajuste garante que todas as variantes de representação sejam comparadas sobre as mesmas partições.
 
-\subsection{Base de Dados}
+\subsection{Bases de Dados}
 \label{sec:base}
 
-Será utilizado o corpus \textit{Fake.Br} \citep{monteiro2018}, publicamente disponível em \url{https://github.com/roneysco/Fake.br-Corpus}, composto por 7.200 notícias em português brasileiro, sendo 3.600 verdadeiras e 3.600 falsas, publicadas entre janeiro de 2016 e janeiro de 2018 \citep{santos2018}. O corpus é \emph{alinhado}: cada notícia falsa é associada a uma notícia verdadeira sobre o mesmo assunto, e o par é identificado pela numeração idêntica dos arquivos nas pastas \texttt{fake} e \texttt{true}. Cada notícia é um arquivo de texto simples, acompanhado de metadados (autor, \textit{link}, categoria, data de publicação e contagens linguísticas).
+O trabalho utiliza dois corpora em português brasileiro. O primeiro é o \textit{Fake.Br} \citep{monteiro2018}, publicamente disponível em \url{https://github.com/roneysco/Fake.br-Corpus}, composto por 7.200 notícias, sendo 3.600 verdadeiras e 3.600 falsas, publicadas entre janeiro de 2016 e janeiro de 2018 \citep{santos2018}. O corpus é \emph{alinhado}: cada notícia falsa é associada a uma notícia verdadeira sobre o mesmo assunto, e o par é identificado pela numeração idêntica dos arquivos nas pastas \texttt{fake} e \texttt{true}. Cada notícia é um arquivo de texto simples, acompanhado de metadados (autor, \textit{link}, categoria, data de publicação e contagens linguísticas).
 
-O repositório oferece três versões: \texttt{full\_texts}, com os textos completos; \texttt{size\_normalized\_texts}, em que, em cada par, o texto mais longo é truncado (em número de palavras) ao tamanho do mais curto, o que pode evitar viés em experimentos de aprendizado; e \texttt{preprocessed}, um CSV com textos sem \textit{stopwords} e sem acentos, contribuição de terceiros. A versão principal deste trabalho será a normalizada em tamanho. A versão completa será usada em uma ablação (Seção~\ref{sec:avaliacao}), e a versão \texttt{preprocessed} não será utilizada, para que toda a normalização fique sob controle do pipeline da Seção~\ref{sec:prepro}.
+O segundo corpus é o \textit{FakeRecogna} \citep{garcia2022}, fornecido como \texttt{FakeRecogna.csv} em UTF-8 com BOM. Ele contém 11.902 notícias válidas (5.951 falsas e 5.951 verdadeiras) e uma linha inválida, com as colunas \texttt{Titulo}, \texttt{Subtitulo}, \texttt{Noticia}, \texttt{Categoria}, \texttt{Data}, \texttt{Autor}, \texttt{URL} e \texttt{Classe}. A convenção de rótulos é inversa à do projeto: \texttt{Classe=0} indica \textit{fake} e \texttt{Classe=1} indica notícia real, de modo que os rótulos são invertidos no carregamento. Apenas título, subtítulo e texto da notícia são concatenados; \texttt{URL}, \texttt{Autor}, \texttt{Categoria} e \texttt{Data} são descartados. Como o FakeRecogna é maior que o Fake.Br, cada classe é limitada a 3.600 exemplos, igualando a contribuição dos dois corpora e evitando que a fonte maior domine o treino. A Tabela~\ref{tab:composicao} resume a composição final.
+
+O repositório do Fake.Br oferece três versões: \texttt{full\_texts}, com os textos completos; \texttt{size\_normalized\_texts}, em que, em cada par, o texto mais longo é truncado ao tamanho do mais curto; e \texttt{preprocessed}, um CSV com textos sem \textit{stopwords} e sem acentos, contribuição de terceiros. Nesta execução foi usada a versão \texttt{full\_texts}, pois o protocolo combina dois corpora e o controle do comprimento é feito explicitamente na avaliação com comprimento pareado (Seção~\ref{sec:avaliacao}). A versão \texttt{preprocessed} não foi utilizada, para que toda a normalização fique sob controle do pipeline da Seção~\ref{sec:prepro}.
 
 \begin{table}[!t]
 \caption{Notícias por categoria no Fake.Br \citep{santos2018}}
@@ -112,18 +114,36 @@ Religião                    &    44 &  0,6 \\
 \end{tabular}
 \end{table}
 
-\textbf{Composição temática.} A Tabela~\ref{tab:categorias} mostra que o corpus é concentrado em política (58,1\%), e que ciência e tecnologia, economia e religião somam apenas 200 notícias (2,8\%). Isso limita a generalização para outros domínios e impede análises estatisticamente confiáveis por categoria nas três categorias menores.
+\begin{table}[!t]
+\caption{Composição do treino combinado por corpus e classe}
+\label{tab:composicao}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.1}
+\begin{tabular}{lrrr}
+\hline
+\textbf{Corpus} & \textbf{Fake} & \textbf{Real} & \textbf{Total} \\
+\hline
+Fake.Br     & 3.600 & 3.600 & 7.200 \\
+FakeRecogna & 3.600 & 3.600 & 7.200 \\
+\hline
+\textbf{Total} & \textbf{7.200} & \textbf{7.200} & \textbf{14.400} \\
+\hline
+\end{tabular}
+\end{table}
 
-\textbf{Dependência entre instâncias.} A estrutura alinhada implica dependência entre pares: cada notícia verdadeira foi escolhida por similaridade lexical com sua falsa \citep{santos2018}. Além disso, como as falsas vêm de apenas quatro sites e as verdadeiras foram buscadas por palavras-chave das falsas, é possível que uma mesma história apareça em mais de uma notícia falsa ou que uma verdadeira seja próxima de várias falsas. A documentação do corpus não quantifica essas ocorrências, que serão medidas (Seção~\ref{sec:particao}) e não presumidas.
+\textbf{Composição temática.} A Tabela~\ref{tab:categorias} mostra que o Fake.Br é concentrado em política (58,1\%), e que ciência e tecnologia, economia e religião somam apenas 200 notícias (2,8\%). Isso limita a generalização para outros domínios e impede análises estatisticamente confiáveis por categoria nas três categorias menores. O FakeRecogna amplia a diversidade de temas e de fontes, mas sua coluna \texttt{Categoria} não é usada como entrada nem para estratificar o treino, de modo que a análise por categoria permanece restrita ao Fake.Br.
 
-\textbf{Fonte e classe.} Todas as notícias falsas vêm de quatro sites, e todas as verdadeiras de três veículos de referência. Portanto, a fonte de publicação é perfeitamente correlacionada com a classe, o que cria o risco de o modelo aprender marcas de fonte (estilo, assinaturas, rodapés) em vez de veracidade. As medidas adotadas estão nas Seções~\ref{sec:prepro} e~\ref{sec:avaliacao}, e o risco é discutido na Seção~\ref{sec:discussao}.
+\textbf{Dependência entre instâncias.} A estrutura alinhada do Fake.Br implica dependência entre pares: cada notícia verdadeira foi escolhida por similaridade lexical com sua falsa \citep{santos2018}. Além disso, como as falsas vêm de apenas quatro sites e as verdadeiras foram buscadas por palavras-chave das falsas, é possível que uma mesma história apareça em mais de uma notícia falsa ou que uma verdadeira seja próxima de várias falsas. O FakeRecogna não possui pares alinhados, mas pode conter republicações e textos quase idênticos entre fontes. A documentação dos corpora não quantifica essas ocorrências; por isso, elas são medidas no agrupamento por similaridade (Seção~\ref{sec:particao}) e não presumidas.
 
-A escolha desta base se justifica por quatro fatores: (i) são notícias, e não comentários sobre notícias, o que a aproxima da tarefa de triagem pretendida; (ii) o alinhamento e o balanceamento (50\%/50\%) controlam o assunto e a prevalência das classes; (iii) a metodologia de coleta é documentada, incluindo a exclusão de meias-verdades; e (iv) é um corpus de referência para o português brasileiro, o que permite comparação com trabalhos anteriores. Seu volume (7.200 notícias) é suficiente para treinar uma rede MLP de porte moderado. As limitações listadas acima são tratadas explicitamente na rotulagem, no pré-processamento, na divisão dos dados e na avaliação.
+\textbf{Fonte e classe.} No Fake.Br, todas as notícias falsas vêm de quatro sites e todas as verdadeiras de três veículos de referência. No FakeRecogna, as falsas provêm majoritariamente de agências de checagem e as verdadeiras de portais como UOL e G1. Em ambos os casos, a fonte de publicação é correlacionada com a classe, o que cria o risco de o modelo aprender marcas de fonte (estilo, assinaturas, rodapés, marcadores de veredito) em vez de veracidade. As medidas adotadas são: descarte de metadados, normalização cega à classe, equilíbrio entre fontes, divisão estratificada por fonte, avaliação por corpus e avaliação com comprimento pareado (Seções~\ref{sec:prepro}, \ref{sec:particao} e~\ref{sec:avaliacao}). O risco residual é discutido na Seção~\ref{sec:discussao}.
+
+A escolha desses corpora se justifica por quatro fatores: (i) são notícias, e não comentários sobre notícias, o que os aproxima da tarefa de triagem pretendida; (ii) o alinhamento e o balanceamento (50\%/50\%) do Fake.Br controlam o assunto e a prevalência das classes, enquanto o FakeRecogna amplia a diversidade de fontes e de temas; (iii) a metodologia de coleta é documentada, incluindo a exclusão de meias-verdades no Fake.Br; e (iv) são corpora de referência para o português brasileiro, o que permite comparação com trabalhos anteriores. O volume combinado (14.400 notícias) é suficiente para treinar uma MLP de porte moderado. As limitações listadas acima são tratadas explicitamente na rotulagem, no pré-processamento, na divisão dos dados e na avaliação, e os resultados são reportados por fonte para não esconder viés de origem atrás da média global.
 
 \subsection{Critérios de Rotulagem}
 \label{sec:rotulagem}
 
-Os rótulos do Fake.Br são binários e resultam da própria construção do corpus, e não de vereditos de agências de checagem; portanto, não há mapeamento de vereditos. A classe positiva ($y=1$) é \textit{falsa} e a negativa ($y=0$) é \textit{verdadeira}, de modo que precisão e \textit{recall} referem-se à detecção de notícias falsas. Os critérios de construção, descritos por Santos \textit{et al.} \citep{santos2018}, estão resumidos na Tabela~\ref{tab:fontes}.
+Os rótulos dos dois corpora são binários. No Fake.Br, resultam da própria construção do corpus, e não de vereditos de agências de checagem; os critérios de construção, descritos por Santos \textit{et al.} \citep{santos2018}, estão resumidos na Tabela~\ref{tab:fontes}. No FakeRecogna, a coluna \texttt{Classe} segue a convenção \texttt{0} = \textit{fake} e \texttt{1} = real, que é invertida para o padrão interno. Em ambos os casos, a classe positiva ($y=1$) é \textit{falsa} e a negativa ($y=0$) é \textit{verdadeira}, de modo que precisão e \textit{recall} referem-se à detecção de notícias falsas.
 
 \begin{table}[!t]
 \caption{Critérios de coleta e rotulagem do Fake.Br \citep{santos2018}}
@@ -142,23 +162,23 @@ Verdadeira ($y=0$) & 3.600 & G1, Folha de S.Paulo, Estadão & Busca por palavras
 \end{tabular}
 \end{table}
 
-Em resumo, as notícias falsas foram coletadas manualmente e verificadas quanto à falsidade, e as meias-verdades (casos em que fatos reais sustentam fatos falsos) foram excluídas, mantendo-se apenas notícias inteiramente falsas. Para cada falsa, a verdadeira correspondente foi a mais similar lexicalmente entre as candidatas, com verificação manual de que tratavam do mesmo assunto; em alguns casos a verdadeira desmente explicitamente a falsa, em outros apenas trata do mesmo tema \citep{santos2018}.
+No Fake.Br, em resumo, as notícias falsas foram coletadas manualmente e verificadas quanto à falsidade, e as meias-verdades (casos em que fatos reais sustentam fatos falsos) foram excluídas, mantendo-se apenas notícias inteiramente falsas. Para cada falsa, a verdadeira correspondente foi a mais similar lexicalmente entre as candidatas, com verificação manual de que tratavam do mesmo assunto; em alguns casos a verdadeira desmente explicitamente a falsa, em outros apenas trata do mesmo tema \citep{santos2018}.
 
 Essas características têm três implicações para a interpretação da tarefa. Primeiro, ``verdadeira'' significa aqui notícia de veículo de referência sobre o mesmo assunto, e não uma afirmação individualmente checada; o que o modelo aprende é, a rigor, a distinção entre falsa confirmada e notícia de veículo de referência. Segundo, a ausência de meias-verdades torna a tarefa mais fácil do que a de um cenário real, em que esse tipo de conteúdo é comum. Terceiro, a fonte e a classe coincidem (Seção~\ref{sec:base}). As regras aplicadas neste trabalho são:
 \begin{enumerate}
-\item \textbf{Os rótulos originais são mantidos}, sem reclassificação.
-\item \textbf{Integridade dos pares.} Verifica-se que cada numeração existe nas duas pastas, com texto não vazio; pares incompletos são excluídos. O identificador do par é preservado.
-\item \textbf{Metadados nunca são entrada do modelo.} Autor, \textit{link} (cujo domínio revela a fonte e, portanto, a classe), categoria e data são usados apenas para particionar os dados e para análises estratificadas.
-\item \textbf{Auditoria manual.} Uma amostra aleatória de pares (por exemplo, 100) será inspecionada para estimar a proporção de verdadeiras que desmentem explicitamente a falsa, em contraste com as que apenas tratam do mesmo tema, e para identificar marcas de fonte nos textos (Seção~\ref{sec:prepro}).
+\item \textbf{Os rótulos originais são mantidos}, sem reclassificação, exceto pela inversão documentada da convenção do FakeRecogna.
+\item \textbf{Integridade dos registros.} No Fake.Br, verifica-se que cada numeração existe nas duas pastas, com texto não vazio; pares incompletos são excluídos e o identificador do par é preservado. No FakeRecogna, linhas com \texttt{Classe} inválida ou texto vazio são descartadas; o índice da linha é preservado como identificador.
+\item \textbf{Metadados nunca são entrada do modelo.} Autor, \textit{link} (cujo domínio revela a fonte e, portanto, a classe), categoria e data são descartados ou usados apenas para particionar e auditar os dados.
+\item \textbf{Auditoria de atalhos.} Um classificador treinado apenas com metadados, artefatos editoriais e comprimento quantifica o vazamento explorável antes e depois da normalização (Seção~\ref{sec:avaliacao}).
 \end{enumerate}
-Após a aplicação das regras, serão reportados o número de instâncias por classe, por categoria e por fonte.
+Após a aplicação das regras, são reportados o número de instâncias por classe, por corpus e por fonte.
 
 \subsection{Pré-processamento e Normalização}
 \label{sec:prepro}
 
-Antes da geração das representações, os textos passarão por uma etapa de normalização, incluindo: conversão para caixa baixa, remoção de pontuação e marcas editoriais (aspas de citação, colchetes de edição, etc.), remoção de caracteres especiais e espaços redundantes, e remoção de ruído.
+Antes da geração das representações, os textos passam por uma etapa de normalização que inclui conversão para caixa baixa, remoção de pontuação e marcas editoriais (aspas de citação, colchetes de edição etc.), remoção de caracteres especiais, compactação de espaços redundantes e remoção de ruído. No modo agressivo adotado no pipeline, também são removidos \textit{boilerplates} de engajamento e entidades numéricas.
 
-Para reduzir atalhos que não dependem da veracidade, três medidas adicionais são adotadas. Primeiro, o modelo recebe apenas o texto da notícia, sem metadados (Seção~\ref{sec:rotulagem}). Segundo, marcas que identificam a fonte são removidas ou mascaradas: nomes dos sete veículos, URLs, créditos de foto e de autoria, e chamadas de rodapé (por exemplo, ``compartilhe'' e ``leia mais''); a lista será construída por inspeção dos textos e pela auditoria dos termos mais discriminativos de um classificador linear (Seção~\ref{sec:avaliacao}). Terceiro, usa-se a versão normalizada em tamanho do corpus, para que o comprimento do texto não separe as classes (Seção~\ref{sec:base}). O efeito dessas decisões é medido em experimentos de ablação (Seção~\ref{sec:avaliacao}).
+Para reduzir atalhos que não dependem da veracidade, três medidas adicionais são adotadas. Primeiro, o modelo recebe apenas o texto da notícia, sem metadados (Seção~\ref{sec:rotulagem}). Segundo, marcas que identificam a fonte são removidas de forma \emph{cega à classe}: nomes de veículos e agências, URLs, créditos de foto e de autoria, e chamadas de rodapé (por exemplo, ``compartilhe'' e ``leia mais''). No FakeRecogna, remove-se também o léxico típico de veredito de agências de checagem (``\#boato'', ``Boato --'', ``Isso é falso'', ``É falso que'', ``fato ou fake'', ``veja o que é \#FATO ou \#FAKE'' e as palavras ``fake'', ``boato'', ``falso'', ``falsa'', ``verdadeiro'' e ``verdadeira''). A remoção é aplicada simetricamente às duas classes, sem consultar o rótulo, para não eliminar pistas apenas dos textos falsos. Terceiro, o comprimento não é truncado nem equalizado no pré-processamento: a versão de textos completos é mantida e o efeito do tamanho é medido por um classificador de atalhos e por avaliação com comprimento pareado (Seção~\ref{sec:avaliacao}).
 
 \subsection{Grupos de Textos Semelhantes e Estratégia de Divisão}
 \label{sec:particao}
@@ -167,11 +187,11 @@ Como o corpus é alinhado e pode conter duplicatas ou textos semanticamente muit
 
 \begin{enumerate}
 \item \textbf{Duplicatas exatas.} São reduzidas a uma instância as duplicatas exatas (mesmo \textit{hash} do texto normalizado) dentro de uma mesma classe. Textos idênticos em classes opostas, se existirem, são inspecionados manualmente.
-\item \textbf{Pares alinhados.} Os dois textos de um par vão sempre para o mesmo subconjunto. Separá-los criaria dependência entre treino e teste, pois o tema compartilhado poderia ser explorado a favor ou contra a classificação correta.
+\item \textbf{Pares alinhados.} No Fake.Br, os dois textos de um par vão sempre para o mesmo subconjunto. Separá-los criaria dependência entre treino e teste, pois o tema compartilhado poderia ser explorado a favor ou contra a classificação correta. No FakeRecogna não há pares alinhados; cada linha começa como um grupo próprio e pode ser unida a outras por quase-duplicata.
 \item \textbf{Quase-duplicatas lexicais.} Dois textos são considerados próximos se a Distância de Hamming normalizada (dividida pelo número de bits) entre seus fingerprints SimHash for menor ou igual a $\tau_h$. O ponto de partida é o limiar usado por Manku \textit{et al.} \citep{manku2007} para quase-duplicatas (distância 3 em 64 bits, ou seja, aproximadamente 0{,}05 normalizada).
 \item \textbf{Proximidade semântica.} Dois textos seriam considerados próximos se a similaridade de cosseno entre seus \textit{embeddings} fosse maior ou igual a $\tau_s$. O limiar \texttt{TAU\_SEMANTIC\_THRESHOLD} está previsto na configuração, mas o agrupamento semântico não foi habilitado nesta execução; as partições usaram apenas pares alinhados e quase-duplicatas lexicais.
 \item \textbf{Grafo de similaridade.} As instâncias são vértices; há aresta entre os dois textos de cada par alinhado e entre quaisquer textos que satisfaçam o critério lexical adotado, inclusive de classes diferentes. Cada componente conexa forma um grupo, e todas as instâncias de um grupo vão para o mesmo subconjunto. A implementação usa Union-Find e comparação vetorizada de Distância de Hamming.
-\item \textbf{Divisão agrupada e estratificada.} A partição 80/20 em treino e teste é obtida com \texttt{StratifiedGroupKFold} (\texttt{scikit-learn}), preservando a proporção entre classes. A validação cruzada de 5 \textit{folds} para seleção de hiperparâmetros não foi executada nesta versão.
+\item \textbf{Divisão agrupada e estratificada.} A partição 80/20 em treino e teste é obtida com \texttt{StratifiedGroupKFold} (\texttt{scikit-learn}), preservando a proporção entre classes e, nesta execução, também entre fontes. A estratificação usa a concatenação do rótulo com o corpus de origem, de modo que Fake.Br e FakeRecogna apareçam em treino e teste nas duas classes; sem isso, uma fonte poderia cair inteira em um dos lados e o desempenho medido refletiria a origem, não a veracidade. A validação cruzada de 5 \textit{folds} para seleção de hiperparâmetros não foi executada nesta versão.
 \item \textbf{Verificação.} Após a divisão, são reportados (a) a distribuição do tamanho dos grupos, incluindo quantos grupos têm mais de um par; (b) a distribuição da Distância de Hamming entre os textos de um mesmo par, comparada à de pares aleatórios; e (c) a distribuição da similaridade máxima entre cada instância de teste e o conjunto de treino. Se surgir uma componente gigante (efeito de encadeamento), os limiares são ajustados ou a componente é subdividida por detecção de comunidades.
 \end{enumerate}
 
@@ -205,7 +225,7 @@ Os limiares $\tau_h$ e $\tau_s$ serão calibrados por inspeção manual de uma a
 \subsection{Geração do Fingerprint Sintático (SimHash)}
 \label{sec:simhash}
 
-A partir do texto normalizado, é aplicado o algoritmo SimHash \citep{sadowski2007} para geração de uma assinatura binária de tamanho fixo (\textit{fingerprint}) para cada notícia, capaz de capturar similaridade estrutural e lexical entre documentos. Nesta versão, adotou-se \texttt{FINGERPRINT\_BITS = 512}, valor que reduz colisões em relação a assinaturas de 64 bits a um custo computacional ainda viável. A implementação tokeniza o texto em n-gramas de 4 caracteres, aplica SHA-512 a cada n-grama, acumula pesos $+1/-1$ por dimensão e binariza pelo sinal da soma; um cache de hashes evita recomputar n-gramas repetidos. A ablação sistemática de 256, 512 e 1024 bits não foi executada e permanece como trabalho futuro. A comparação entre fingerprints usa a Distância de Hamming \citep{hamming1950} exclusivamente como métrica auxiliar de similaridade: na construção dos grupos (Seção~\ref{sec:particao}). Ela não é usada para decidir a veracidade de um texto.
+A partir do texto normalizado, é aplicado o algoritmo SimHash \citep{sadowski2007} para geração de uma assinatura binária de tamanho fixo (\textit{fingerprint}) para cada notícia, capaz de capturar similaridade estrutural e lexical entre documentos. Nesta versão, adotou-se \texttt{FINGERPRINT\_BITS = 64}, valor compatível com a implementação e com o custo computacional do agrupamento; a comparação sistemática de 64, 128 e 256 bits não foi executada e permanece como trabalho futuro. A implementação tokeniza o texto em n-gramas de 4 caracteres, aplica SHA-512 a cada n-grama, acumula pesos $+1/-1$ por dimensão e binariza pelo sinal da soma; um cache de hashes evita recomputar n-gramas repetidos. A comparação entre fingerprints usa a Distância de Hamming \citep{hamming1950} exclusivamente como métrica auxiliar de similaridade: na construção dos grupos (Seção~\ref{sec:particao}). Ela não é usada para decidir a veracidade de um texto.
 
 \subsection{Geração de Embeddings Semânticos}
 \label{sec:embeddings}
@@ -215,7 +235,7 @@ Para capturar relações semânticas não detectadas pelo SimHash, cada notícia
 \subsection{Fusão das Representações}
 \label{sec:fusao}
 
-Como o SimHash produz uma assinatura binária e o \textit{embedding} produz um vetor contínuo, as duas representações são concatenadas após padronização das \textit{features} (média zero e variância unitária, com parâmetros ajustados apenas no treino). Nesta execução, o \textit{embedding} foi mantido contínuo (\texttt{binarize=False}), resultando em um vetor de 640 dimensões ($512 + 128$) como entrada da MLP. A binarização opcional do \textit{embedding} por limiarização dimensão a dimensão (mediana ou média calculada no treino) está implementada no \texttt{EmbeddingGenerator} e pode ser avaliada em ablações futuras; quando habilitada, os limiares são calculados uma única vez no treino e reaplicados ao teste, sem recálculo, evitando vazamento de informação (\textit{data leakage}) entre as partições.
+Como o SimHash produz uma assinatura binária e o \textit{embedding} produz um vetor contínuo, as duas representações são concatenadas após padronização das \textit{features} (média zero e variância unitária, com parâmetros ajustados apenas no treino). Nesta execução, o \textit{embedding} foi mantido contínuo (\texttt{binarize=False}), resultando em um vetor de 576 dimensões ($64 + 128$) como entrada da MLP. A binarização opcional do \textit{embedding} por limiarização dimensão a dimensão (mediana ou média calculada no treino) está implementada no \texttt{EmbeddingGenerator} e pode ser avaliada em ablações futuras; quando habilitada, os limiares são calculados uma única vez no treino e reaplicados ao teste, sem recálculo, evitando vazamento de informação (\textit{data leakage}) entre as partições.
 
 \subsection{Classificação}
 \label{sec:classificacao}
@@ -227,17 +247,20 @@ A parada antecipada do \texttt{MLPClassifier} separa internamente uma fração e
 \subsection{Avaliação}
 \label{sec:avaliacao}
 
-O desempenho do modelo será avaliado sobre o conjunto de teste (20\% dos dados, formado por grupos nunca vistos durante o treinamento ou a validação cruzada) por meio das métricas de acurácia, precisão, \textit{recall} e F1-\textit{score} da classe de notícias falsas, além do F1 macro e da matriz de confusão para análise detalhada dos erros (falsos positivos e falsos negativos), todas calculadas com o módulo \texttt{sklearn.metrics}. Como as classes são balanceadas, o classificador trivial atinge cerca de 50\% de acurácia, que serve de piso de referência. Os experimentos serão repetidos com diferentes sementes de divisão, reportando-se média e desvio-padrão.
+O desempenho do modelo é avaliado sobre o conjunto de teste (20\% dos dados, formado por grupos nunca vistos durante o treinamento) por meio das métricas de acurácia, precisão, \textit{recall} e F1-\textit{score} da classe de notícias falsas, além do F1 ponderado, ROC-AUC, MCC e da matriz de confusão para análise detalhada dos erros (falsos positivos e falsos negativos), todas calculadas com o módulo \texttt{sklearn.metrics}. Como o teste é praticamente balanceado, o classificador trivial atinge cerca de 50\% de acurácia, que serve de piso de referência. A execução principal usa semente fixa 42; o \textit{baseline} é reportado com margem de $\pm 0{,}85$ p.p.
 
 Para sustentar a discussão da Seção~\ref{sec:discussao}, o protocolo executado inclui:
 \begin{itemize}
 \item \textbf{Intervalo de confiança:} IC 95\% para a acurácia por aproximação normal/Wilson e por \textit{bootstrap} com 1.000 reamostragens.
 \item \textbf{\textit{Baseline} clássico:} TF-IDF (unigramas e bigramas, 10.000 \textit{features}) com regressão logística, treinado e avaliado exatamente sobre as mesmas partições do modelo híbrido.
 \item \textbf{Diagnóstico de vazamento:} relato do número de duplicatas exatas removidas, de quase-duplicatas agrupadas e da verificação explícita de que nenhum grupo aparece em treino e teste.
-\item \textbf{Avaliação fora do domínio:} transferência do modelo treinado no Fake.Br para uma amostra balanceada do repositório Central dos Fatos \citep{couto2021}, com 340 notícias de cada classe.
+\item \textbf{Avaliação por fonte:} métricas separadas para Fake.Br e FakeRecogna, além do global, para detectar viés de origem.
+\item \textbf{Comprimento pareado:} seleção de exemplos fake e real com distribuições de comprimento equivalentes, em cinco faixas, para estimar o desempenho sem o atalho de tamanho.
+\item \textbf{Auditoria de atalhos:} classificador treinado apenas com artefatos editoriais, antes e depois da normalização, e com metadados mais comprimento.
+\item \textbf{Avaliação fora do domínio:} transferência do modelo treinado no corpus combinado para uma amostra balanceada do repositório Central dos Fatos \citep{couto2021}, com 340 notícias de cada classe, incluindo \textit{baseline} e comprimento pareado.
 \item \textbf{Diagnóstico de sobreajuste:} curvas de perda de treino e de validação, melhor época, acionamento do \textit{early stopping} e \textit{gap} treino--teste.
 \end{itemize}
-Não foram executadas nesta versão: ablações de representação (somente SimHash, somente \textit{embedding}), \textit{k}-NN por Hamming, classe majoritária, acurácia por par, análise estratificada por fonte/categoria, divisão temporal e \textit{leave-one-source-out}. Essas comparações são necessárias para quantificar a contribuição individual de cada componente e são indicadas como trabalho futuro.
+Não foram executadas nesta versão: ablações de representação (somente SimHash, somente \textit{embedding}), \textit{k}-NN por Hamming, classe majoritária, acurácia por par, análise por categoria, divisão temporal e \textit{leave-one-source-out}. Em particular, a comparação da avaliação OOD com a execução anterior, que usava apenas o Fake.Br, não é uma ablação controlada: normalização, composição do treino e balanceamento de fontes mudaram simultaneamente. Essas comparações são necessárias para quantificar a contribuição individual de cada componente e são indicadas como trabalho futuro.
 
 \subsection{Ferramentas e Pipeline de Implementação}
 \label{sec:ferramentas}
@@ -266,16 +289,16 @@ Todo o pipeline será implementado em Python 3, utilizando: \texttt{pandas}/\tex
 \subsection{Configuração Executada e Controle de Vazamento}
 \label{sec:config_exec}
 
-O pipeline foi executado sobre o corpus Fake.Br completo (7.200 notícias). A normalização removeu marcas de veículos, cabeçalhos de agência, créditos de mídia, URLs e entidades numéricas de forma simétrica e cega à classe. Os \textit{fingerprints} SimHash de 512 bits foram gerados sobre n-gramas de 4 caracteres e usados tanto como \textit{features} quanto para o agrupamento de quase-duplicatas ($\tau_h = 0{,}05$, ou seja, até 25 bits de diferença em 512). Os \textit{embeddings} LSA de 128 dimensões foram ajustados somente no treino. A entrada da MLP teve 640 dimensões.
+O pipeline foi executado sobre o corpus combinado (14.400 notícias: 7.200 do Fake.Br e 7.200 do FakeRecogna). A normalização removeu, de forma simétrica e cega à classe, marcas de veículos e agências, cabeçalhos, créditos de mídia, URLs, entidades numéricas, \textit{boilerplates} de engajamento e marcadores de veredito do FakeRecogna. Os \textit{fingerprints} SimHash de 64 bits foram gerados sobre n-gramas de 4 caracteres e usados tanto como \textit{features} quanto para o agrupamento de quase-duplicatas ($\tau_h = 0{,}05$, ou seja, até 3 bits de diferença em 64). Os \textit{embeddings} LSA de 128 dimensões foram ajustados somente no treino. A entrada da MLP teve 576 dimensões.
 
-O protocolo de agrupamento removeu 2 duplicatas exatas, agrupou 21 pares de quase-duplicatas lexicais e manteve cada par alinhado do Fake.Br no mesmo grupo, resultando em 3.579 grupos para 7.198 notícias. A divisão 80/20 gerou 5.759 amostras de treino (2.880 falsas e 2.879 verdadeiras) e 1.439 de teste (720 falsas e 719 verdadeiras). A verificação final encontrou \textbf{zero grupos compartilhados} entre treino e teste.
+O protocolo de agrupamento removeu 3 duplicatas exatas, agrupou 142 pares de quase-duplicatas lexicais e manteve cada par alinhado do Fake.Br no mesmo grupo, resultando em 10.657 grupos para 14.397 notícias. A divisão 80/20 gerou 11.517 amostras de treino e 2.880 de teste, com 1.440 exemplos de cada corpus e 1.440 falsos e 1.440 verdadeiros no total. A verificação final encontrou \textbf{zero grupos compartilhados} entre treino e teste.
 
 \subsection{Desempenho Preditivo}
 
-A Tabela~\ref{tab:resultados_novo} consolida as métricas no conjunto de teste. A acurácia foi de 93,26\%, com IC 95\% de [91,87\%, 94,58\%] pelo método \textit{bootstrap} e margem de $\pm 1{,}30$ ponto percentual pela aproximação normal. O F1 ponderado e o F1 macro coincidem (0,9326) porque o teste permaneceu praticamente balanceado. O MCC de 0,8652 e o ROC-AUC de 0,9817 confirmam discriminação consistente.
+A Tabela~\ref{tab:resultados_novo} consolida as métricas no conjunto de teste. A acurácia foi de 92,53\%, com IC 95\% de [91,53\%, 93,51\%] pelo método \textit{bootstrap}. O F1 ponderado foi de 0,9253, o ROC-AUC de 0,9803 e o MCC de 0,8507, indicando discriminação consistente, embora inferior à do \textit{baseline} (Seção~\ref{sec:baseline}).
 
 \begin{table}[!t]
-\caption{Desempenho da abordagem híbrida (SimHash 512 bits + LSA 128 dims + MLP) no teste do Fake.Br}
+\caption{Desempenho da abordagem híbrida (SimHash 64 bits + LSA 128 dims + MLP) no teste do corpus combinado}
 \label{tab:resultados_novo}
 \centering
 \footnotesize
@@ -284,31 +307,32 @@ A Tabela~\ref{tab:resultados_novo} consolida as métricas no conjunto de teste. 
 \hline
 \textbf{Métrica} & \textbf{Valor} \\
 \hline
-Acurácia Global (IC 95\%)        & 93,26\% [91,87; 94,58] \\
-Acurácia Balanceada              & 93,26\% \\
-F1-Score Macro                   & 0,9326 \\
-F1-Score Ponderado               & 0,9326 \\
-Precisão / Recall (Weighted)     & 0,9326 / 0,9326 \\
-Especificidade                   & 93,32\% \\
-ROC-AUC                          & 0,9817 \\
-MCC (Matthews)                   & 0,8652 \\
+Acurácia Global (IC 95\%)        & 92,53\% [91,53; 93,51] \\
+Acurácia Balanceada              & 92,53\% \\
+F1-Score Ponderado               & 0,9253 \\
+Precisão / Recall (Weighted)     & 0,9253 / 0,9253 \\
+Especificidade                   & 92,29\% \\
+ROC-AUC                          & 0,9803 \\
+MCC (Matthews)                   & 0,8507 \\
 \hline
-Acurácia no Treino               & 98,37\% \\
-\textit{Gap} Treino$-$Teste      & ${\approx}5{,}11$\,pp \\
+Amostras de Teste                & 2.880 \\
+Melhor época (\textit{val\_loss}) & 4 \\
+Época do \textit{early stopping}  & 12 \\
+\textit{Gap} Treino$-$Teste      & 4,50\,pp \\
 \hline
 \end{tabular}
 \end{table}
 
-A matriz de confusão (Figura~\ref{fig:cm_novo}) mostra 671 verdadeiros negativos, 48 falsos positivos, 49 falsos negativos e 671 verdadeiros positivos. Os erros são praticamente simétricos entre as classes, o que é coerente com o balanceamento do teste e com a acurácia balanceada igual à global.
+A matriz de confusão (Figura~\ref{fig:cm_novo}) mostra 1.329 verdadeiros negativos, 111 falsos positivos, 104 falsos negativos e 1.336 verdadeiros positivos. Os erros são praticamente simétricos entre as classes, o que é coerente com o balanceamento do teste e com a acurácia balanceada igual à global.
 
 \begin{figure}[!t]
 \centering
 \includegraphics[width=0.85\columnwidth]{../outputs/plots/confusion_matrix.png}
-\caption{Matriz de confusão no conjunto de teste (1.439 amostras).}
+\caption{Matriz de confusão no conjunto de teste (2.880 amostras).}
 \label{fig:cm_novo}
 \end{figure}
 
-As curvas ROC e Precision-Recall (Figura~\ref{fig:roc_novo}) reforçam a qualidade discriminativa: AUC-ROC de 0,9817 e \textit{Average Precision} compatível. A curva ROC sobe rapidamente, indicando que limiares mais conservadores conseguem alta sensibilidade com poucos falsos positivos, propriedade relevante para triagem.
+As curvas ROC e Precision-Recall (Figura~\ref{fig:roc_novo}) reforçam a qualidade discriminativa: AUC-ROC de 0,9803 e \textit{Average Precision} compatível. A curva ROC sobe rapidamente, indicando que limiares mais conservadores conseguem alta sensibilidade com poucos falsos positivos, propriedade relevante para triagem.
 
 \begin{figure}[!t]
 \centering
@@ -319,7 +343,7 @@ As curvas ROC e Precision-Recall (Figura~\ref{fig:roc_novo}) reforçam a qualida
 
 \subsection{Dinâmica de Aprendizado e Sobreajuste}
 
-O treinamento registrou explicitamente a perda de treino e a de validação a cada época. A melhor \textit{val\_loss} ocorreu já na época 3 (0,1532); a partir daí a perda de validação parou de cair, enquanto a perda de treino continuou diminuindo até 0,0010. O \textit{early stopping} foi acionado na época 11 e restaurou os pesos da época 3. A acurácia de treino chegou a 98,37\%, contra 93,26\% no teste, um \textit{gap} de 5,11 pontos percentuais (Figura~\ref{fig:loss_novo}).
+O treinamento registrou explicitamente a perda de treino e a de validação a cada época. A melhor \textit{val\_loss} ocorreu na época 4; a partir daí a perda de validação parou de cair, enquanto a perda de treino continuou diminuindo. O \textit{early stopping} foi acionado na época 12 e restaurou os pesos da época 4. A acurácia de treino superou a de teste em 4,50 pontos percentuais (Figura~\ref{fig:loss_novo}).
 
 Esse padrão é a evidência direta de memorização: sem monitorar a \textit{val\_loss}, o painel de treino daria a impressão de convergência perfeita, mas o modelo já estava decorando o treino. O \textit{early stopping} reduziu o sobreajuste, embora o \textit{gap} residual indique que regularização adicional (\textit{dropout} ou penalização $L_2$) ainda é necessária.
 
@@ -331,8 +355,9 @@ Esse padrão é a evidência direta de memorização: sem monitorar a \textit{va
 \end{figure}
 
 \subsection{Comparação com o \textit{Baseline} Clássico}
+\label{sec:baseline}
 
-A Tabela~\ref{tab:baseline_novo} compara a proposta híbrida com TF-IDF + regressão logística treinado nas mesmas partições. O \textit{baseline} obteve 97,15\% de acurácia (IC 95\%: 96,29--98,01\%), F1 ponderado de 0,9715 e ROC-AUC de 0,9941, superando a MLP em 3,89 pontos percentuais de acurácia e 0,0389 de F1. Esse resultado é central: sob um protocolo sem vazamento, a combinação SimHash + LSA + MLP \emph{não} agrega ganho sobre uma representação esparsa clássica. A conclusão do trabalho, portanto, muda em relação a uma leitura ingênua das métricas do modelo neural.
+A Tabela~\ref{tab:baseline_novo} compara a proposta híbrida com TF-IDF + regressão logística treinado nas mesmas partições. O \textit{baseline} obteve 94,27\% de acurácia ($\pm 0{,}85$ p.p.), F1 ponderado de 0,9427 e ROC-AUC de 0,9877, superando a MLP em 1,74 ponto percentual de acurácia e 0,0174 de F1. Esse resultado é central: sob um protocolo sem vazamento e com dois corpora, a combinação SimHash + LSA + MLP \emph{não} agrega ganho sobre uma representação esparsa clássica. A conclusão do trabalho, portanto, se mantém em relação à execução anterior: o modelo neural não supera o \textit{baseline}.
 
 \begin{table}[!t]
 \caption{Proposta híbrida versus \textit{baseline} TF-IDF + regressão logística (mesmas partições)}
@@ -344,24 +369,67 @@ A Tabela~\ref{tab:baseline_novo} compara a proposta híbrida com TF-IDF + regres
 \hline
 \textbf{Métrica} & \textbf{Baseline (LogReg)} & \textbf{MLP híbrida} \\
 \hline
-Acurácia (IC 95\%)     & 97,15\% [96,29; 98,01] & 93,26\% [91,87; 94,58] \\
-F1-Score Ponderado     & 0,9715 & 0,9326 \\
-ROC-AUC                & 0,9941 & 0,9817 \\
+Acurácia (margem)      & 94,27\% $\pm$ 0,85 & 92,53\% [91,53; 93,51] \\
+F1-Score Ponderado     & 0,9427 & 0,9253 \\
+ROC-AUC                & 0,9877 & 0,9803 \\
 \hline
 \end{tabular}
 \end{table}
 
-\subsection{Auditoria de Marcas de Fonte Residuais}
+\subsection{Desempenho por Fonte e com Comprimento Pareado}
+\label{sec:por_fonte}
 
-Para verificar se a normalização eliminou os artefatos de fonte, foram inspecionados os termos com maior peso no classificador TF-IDF + regressão logística, que serve como sonda interpretável do vocabulário. Entre os termos associados à classe falsa apareceram ``lula'', ``dilma'', ``coréia'', ``leia também'', ``hoje NUMERO'', ``ontem NUMERO'' e ``valor\_monetario NUMERO''. Entre os associados à classe verdadeira apareceram ``nesta'', ``segunda-feira'', ``terça'', ``quarta'', ``quinta'', ``segundo'', ``afirmou'' e ``ano''.
+A Tabela~\ref{tab:fontes_resultados} decompõe o teste por corpus. O \textit{baseline} vence a MLP nas duas fontes e no global. A queda sob comprimento pareado é muito maior no Fake.Br (94,72\% $\rightarrow$ 80,45\%) do que no FakeRecogna (90,35\% $\rightarrow$ 89,59\%), o que indica dependência residual do atalho de tamanho sobretudo no corpus alinhado. No global, a acurácia pareada é de 90,41\% (n=1.752), ainda acima do acaso, mas 2,12 pontos percentuais abaixo da acurácia global.
 
-A presença de ``leia também'' e de expressões temporais fixas (``hoje/ontem NUMERO'', dias da semana) mostra que ainda restam pistas de estilo editorial e de formatação, apesar da remoção de nomes de veículos. Os nomes de políticos, por sua vez, refletem a concentração temática do corpus em política (58,1\%). Esses achados são consistentes com a hipótese de viés de fonte e ajudam a explicar tanto o bom desempenho do \textit{baseline} quanto a queda fora do domínio: parte do sinal aprendido é específica do estilo e do tema do Fake.Br, não da veracidade em si.
+\begin{table}[!t]
+\caption{Desempenho por fonte e com comprimento pareado no teste}
+\label{tab:fontes_resultados}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabular}{lrrr}
+\hline
+\textbf{Teste} & \textbf{MLP} & \textbf{Baseline} & \textbf{MLP pareada} \\
+\hline
+Fake.Br (n=1.440)     & 94,72\% & 96,25\% & 80,45\% (n=312) \\
+FakeRecogna (n=1.440) & 90,35\% & 92,29\% & 89,59\% (n=1.076) \\
+Global (n=2.880)      & 92,53\% & 94,27\% & 90,41\% (n=1.752) \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Auditoria de Atalhos e Marcas de Fonte Residuais}
+
+Para verificar se a normalização eliminou os artefatos de fonte, foi treinado um classificador ``só de atalhos'', sem acesso ao conteúdo semântico, usando características de superfície e de formatação. A Tabela~\ref{tab:atalhos} mostra que os artefatos editoriais permitiam 82,99\% de acurácia antes da normalização (ROC-AUC de 0,8783) e caem para 54,83\% depois dela (ROC-AUC de 0,6005), próximo do acaso. Entretanto, metadados mais comprimento alcançam 87,95\% (ROC-AUC de 0,9557), pois no corpus combinado as notícias reais têm em média cerca de 3.749 caracteres, contra cerca de 909 nas falsas. O comprimento é, portanto, o atalho dominante e não é removível por pré-processamento textual.
+
+\begin{table}[!t]
+\caption{Auditoria de atalhos no conjunto de teste (2.880 amostras)}
+\label{tab:atalhos}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabular}{lcc}
+\hline
+\textbf{Classificador de atalhos} & \textbf{Acurácia} & \textbf{ROC-AUC} \\
+\hline
+Artefatos antes da normalização  & 82,99\% & 0,8783 \\
+Artefatos depois da normalização & 54,83\% & 0,6005 \\
+Metadados + comprimento          & 87,95\% & 0,9557 \\
+\hline
+\end{tabular}
+\end{table}
+
+A auditoria dos termos mais discriminativos do \textit{baseline} ainda encontra expressões temporais e nomes de políticos, consistentes com estilo editorial e com a concentração temática do Fake.Br em política. Esses achados ajudam a explicar tanto o bom desempenho do \textit{baseline} quanto a queda fora do domínio: parte do sinal aprendido é específica de estilo, tema e comprimento, não da veracidade em si. Por isso, os resultados devem ser lidos em conjunto com as métricas por fonte e com comprimento pareado.
 
 \subsection{Generalização Fora do Domínio}
 
-Para avaliar transferência, o modelo treinado no Fake.Br foi aplicado a uma amostra balanceada do repositório Central dos Fatos \citep{couto2021}, com 340 notícias de cada classe (o corpus original é fortemente desbalanceado, com cerca de 11.307 checagens de desinformação e 340 de conteúdo verdadeiro). A acurácia caiu para 58,97\% (IC 95\%: $\pm 3{,}70$), com F1 macro de 0,5718, uma queda de 34,29 pontos percentuais em relação ao teste no domínio. A acurácia balanceada é idêntica à global porque a amostra OOD foi balanceada.
+Para avaliar transferência, o modelo treinado no corpus combinado foi aplicado a uma amostra balanceada do repositório Central dos Fatos \citep{couto2021}, com 340 notícias de cada classe (o corpus original é fortemente desbalanceado, com cerca de 11.307 checagens de desinformação e 340 de conteúdo verdadeiro). A rotulagem foi estrita: vereditos ambíguos, como ``de olho'' e ``impreciso'', foram descartados, e nenhum vocabulário, \textit{embedding} ou limiar foi reajustado no domínio externo.
 
-A queda expressiva mostra que o modelo aprendeu padrões específicos do Fake.Br --- estilo dos veículos, temas de 2016--2018 e vocabulário do corpus --- que não transferem para outro repositório de checagens. Isso é consistente com a literatura que alerta para o risco de viés de fonte e de dependência temporal em detecção de \textit{fake news}. O painel integrado da Figura~\ref{fig:dashboard_novo} resume treino, teste, \textit{baseline} e OOD.
+A acurácia da MLP foi de 73,68\%, com F1 de 0,7339 e ROC-AUC de 0,7932. O \textit{baseline} TF-IDF + regressão logística obteve 75,59\%, F1 de 0,7540 e ROC-AUC de 0,8044, superando a abordagem híbrida também fora do domínio. A queda em relação ao teste in-domain foi de 18,85 pontos percentuais. Sob comprimento pareado (n=500), a acurácia caiu para 68,60\% na MLP e 70,00\% no \textit{baseline}, com F1 de 0,6830 e 0,6974, respectivamente. A execução anterior, treinada apenas no Fake.Br, havia obtido 62,21\% no OOD; a melhora para 73,68\% é consistente com a maior diversidade de fontes, mas \emph{não} deve ser atribuída isoladamente à inclusão do FakeRecogna, pois normalização, composição do treino e balanceamento mudaram ao mesmo tempo.
+
+A queda expressiva mostra que o modelo ainda aprende padrões específicos dos corpora de origem --- estilo dos veículos, temas e vocabulário --- que não transferem completamente para outro repositório de checagens. Isso é consistente com a literatura que alerta para o risco de viés de fonte e de dependência temporal em detecção de \textit{fake news}. O painel integrado da Figura~\ref{fig:dashboard_novo} resume treino, teste, \textit{baseline} e OOD.
 
 \begin{figure}[!t]
 \centering
@@ -372,7 +440,7 @@ A queda expressiva mostra que o modelo aprendeu padrões específicos do Fake.Br
 
 \subsection{Síntese dos Achados}
 
-Três achados organizam a interpretação. Primeiro, o protocolo sem vazamento produz uma estimativa mais conservadora e crível do que a divisão aleatória: 93,26\% em vez de valores próximos de 99\%. Segundo, o \textit{baseline} TF-IDF + regressão logística supera a proposta híbrida, o que questiona a hipótese de que \textit{fingerprints} binários agregam informação útil como entrada de uma MLP neste corpus. Terceiro, a generalização fora do domínio é limitada (58,97\%), indicando dependência de características específicas do corpus de origem.
+Três achados organizam a interpretação. Primeiro, o protocolo sem vazamento e com controle de fonte produz uma estimativa mais conservadora e crível do que a divisão aleatória: 92,53\% no corpus combinado. Segundo, o \textit{baseline} TF-IDF + regressão logística supera a proposta híbrida tanto no teste in-domain (94,27\% contra 92,53\%) quanto no OOD (75,59\% contra 73,68\%), o que questiona a hipótese de que \textit{fingerprints} binários agregam informação útil como entrada de uma MLP. Terceiro, o desempenho é heterogêneo por fonte e sensível ao comprimento: 94,72\% no Fake.Br e 90,35\% no FakeRecogna, caindo para 80,45\% e 89,59\% sob comprimento pareado. A generalização externa permanece limitada (73,68\%, ou 68,60\% com comprimento pareado), indicando dependência de características específicas dos corpora de origem.
 
 \section{Discussão e Ameaças à Validade}
 \label{sec:discussao}
@@ -381,15 +449,15 @@ Esta seção interpreta os resultados obtidos (Seção~\ref{sec:resultados}) e d
 
 \subsection{Similaridade textual versus veracidade}
 
-O SimHash e a Distância de Hamming medem proximidade na forma superficial do texto, e não a veracidade do conteúdo. No Fake.Br isso é especialmente nítido: a verdadeira de cada par foi escolhida por ser lexicalmente a mais próxima da falsa, de modo que a vizinhança textual de uma notícia falsa tende a conter justamente a notícia de rótulo oposto. Duas consequências orientam a leitura dos resultados. Primeiro, a MLP só consegue extrair veracidade do fingerprint na medida em que existam regularidades (vocabulário, estrutura, \textit{templates}) correlacionadas ao rótulo; proximidade, por si só, não é evidência de mesmo veredito. Segundo, o \textit{baseline} \textit{k}-NN por Distância de Hamming quantifica quanto da tarefa pode ser resolvido apenas por similaridade com exemplos de treino. Se a MLP superar esse \textit{baseline} de forma consistente, inclusive nas faixas de baixa similaridade com o treino e na acurácia por par, há indício de generalização; se o ganho se concentrar nas faixas de alta similaridade, o desempenho deve ser atribuído principalmente à recuperação de conteúdos já vistos, e não à detecção de desinformação em textos novos. Essa leitura só é possível porque o protocolo de divisão (Seção~\ref{sec:particao}) controla a sobreposição entre treino e teste.
+O SimHash e a Distância de Hamming medem proximidade na forma superficial do texto, e não a veracidade do conteúdo. No Fake.Br isso é especialmente nítido: a verdadeira de cada par foi escolhida por ser lexicalmente a mais próxima da falsa, de modo que a vizinhança textual de uma notícia falsa tende a conter justamente a notícia de rótulo oposto. Duas consequências orientam a leitura dos resultados. Primeiro, a MLP só consegue extrair veracidade do fingerprint na medida em que existam regularidades (vocabulário, estrutura, \textit{templates}) correlacionadas ao rótulo; proximidade, por si só, não é evidência de mesmo veredito. Segundo, o \textit{baseline} \textit{k}-NN por Distância de Hamming, não executado nesta versão, quantificaria quanto da tarefa pode ser resolvido apenas por similaridade com exemplos de treino. Se a MLP superasse esse \textit{baseline} de forma consistente, inclusive nas faixas de baixa similaridade com o treino e na acurácia por par, haveria indício de generalização; se o ganho se concentrasse nas faixas de alta similaridade, o desempenho deveria ser atribuído principalmente à recuperação de conteúdos já vistos, e não à detecção de desinformação em textos novos. Essa leitura só é possível porque o protocolo de divisão (Seção~\ref{sec:particao}) controla a sobreposição entre treino e teste.
 
 \subsection{Fatores de confusão}
 
-Quatro fatores podem fazer o modelo acertar pelos motivos errados. O primeiro é a \emph{fonte}: como as falsas vêm de quatro sites e as verdadeiras de três veículos, um modelo sensível a estilo e a marcas de publicação (provável no caso do SimHash, que captura padrões lexicais e de estrutura) pode separar as classes pela origem e não pelo conteúdo. Se o desempenho cair de forma acentuada no \textit{leave-one-source-out}, ou ao remover as marcas de fonte, isso indica dependência de estilo editorial. O segundo é o \emph{comprimento}: como a versão completa tem verdadeiras mais longas que as falsas, o comprimento pode servir de atalho, e a comparação com a versão normalizada em tamanho e com o classificador de atalho mede essa dependência. O terceiro é o \emph{tema}: a concentração em política (58,1\%) e a estrutura alinhada fazem com que parte do desempenho possa refletir o assunto dominante; a acurácia por par e a análise por categoria ajudam a separar esse efeito. O quarto é a \emph{semântica do rótulo}: ``verdadeira'' designa notícia de veículo de referência sobre o mesmo assunto, e não afirmação individualmente verificada (Seção~\ref{sec:rotulagem}). Resultados altos nesse corpus, portanto, podem refletir distinções de fonte e de estilo, e não somente de veracidade, e devem ser lidos com essa ressalva.
+Quatro fatores podem fazer o modelo acertar pelos motivos errados. O primeiro é a \emph{fonte}: no Fake.Br, as falsas vêm de quatro sites e as verdadeiras de três veículos; no FakeRecogna, as falsas vêm majoritariamente de agências de checagem e as verdadeiras de portais. Um modelo sensível a estilo e a marcas de publicação (provável no caso do SimHash, que captura padrões lexicais e de estrutura) pode separar as classes pela origem e não pelo conteúdo. A normalização cega à classe, o descarte de metadados, o equilíbrio entre fontes e a avaliação por corpus reduzem esse risco, mas o \textit{leave-one-source-out} não foi executado. O segundo é o \emph{comprimento}: no corpus combinado, as notícias reais têm cerca de 3.749 caracteres em média, contra cerca de 909 nas falsas; o classificador de atalhos com metadados e comprimento atinge 87,95\%, e a acurácia global cai de 92,53\% para 90,41\% sob comprimento pareado, com queda mais acentuada no Fake.Br (80,45\%). O terceiro é o \emph{tema}: a concentração do Fake.Br em política (58,1\%) e a estrutura alinhada fazem com que parte do desempenho possa refletir o assunto dominante; a acurácia por par e a análise por categoria não foram executadas. O quarto é a \emph{semântica do rótulo}: ``verdadeira'' designa notícia de veículo de referência ou checagem sobre o mesmo assunto, e não afirmação individualmente verificada (Seção~\ref{sec:rotulagem}). Resultados altos, portanto, podem refletir distinções de fonte, estilo, comprimento e tema, e não somente de veracidade, e devem ser lidos com essa ressalva.
 
 \subsection{Limitações dos dados}
 
-O corpus cobre apenas janeiro de 2016 a janeiro de 2018, de modo que mudanças posteriores nos temas e nas estratégias de desinformação não estão representadas; a divisão temporal não foi executada nesta versão. A exclusão das meias-verdades torna a tarefa mais fácil do que o cenário real. As categorias de ciência e tecnologia, economia e religião têm poucas amostras e não permitem conclusões estatisticamente confiáveis. O \textit{embedding} foi mantido contínuo nesta execução; a binarização prevista na Seção~\ref{sec:fusao} não foi avaliada. A validação externa foi realizada em outro repositório de checagens \citep{couto2021} e revelou queda substancial de desempenho (58,97\%), o que reforça a necessidade de protocolos de transferência e de \textit{leave-one-source-out} em trabalhos futuros.
+O Fake.Br cobre apenas janeiro de 2016 a janeiro de 2018, de modo que mudanças posteriores nos temas e nas estratégias de desinformação não estão representadas; a divisão temporal não foi executada nesta versão. O FakeRecogna amplia a diversidade de fontes e de temas, mas também é um corpus de checagem, com forte associação entre classe e origem editorial. A exclusão das meias-verdades no Fake.Br torna a tarefa mais fácil do que o cenário real. As categorias de ciência e tecnologia, economia e religião do Fake.Br têm poucas amostras e não permitem conclusões estatisticamente confiáveis; a análise por categoria não foi executada. O \textit{embedding} foi mantido contínuo nesta execução; a binarização prevista na Seção~\ref{sec:fusao} não foi avaliada. O comprimento segue como atalho relevante, o que motivou o protocolo pareado. A validação externa foi realizada em outro repositório de checagens \citep{couto2021} e revelou queda substancial de desempenho (73,68\%, ou 68,60\% com comprimento pareado), o que reforça a necessidade de protocolos de transferência e de \textit{leave-one-source-out} em trabalhos futuros.
 
 \subsection{Sensibilidade aos limiares de similaridade}
 
@@ -399,11 +467,11 @@ Os limiares $\tau_h$ e $\tau_s$ controlam um compromisso: limiares frouxos demai
 \section{Conclusão}
 \label{sec:conclusao}
 
-Este trabalho propôs e avaliou uma abordagem híbrida de detecção de \textit{fake news} que combina \textit{fingerprints} SimHash de 512 bits, \textit{embeddings} LSA de 128 dimensões e uma rede MLP, com um protocolo de divisão que impede o vazamento de duplicatas, quase-duplicatas e pares alinhados entre treino e teste. Sobre o Fake.Br, a abordagem alcançou 93,26\% de acurácia (IC 95\%: 91,87--94,58\%), F1 ponderado de 0,9326, ROC-AUC de 0,9817 e MCC de 0,8652. O monitoramento da perda de validação mostrou memorização a partir da época 3, com \textit{early stopping} na época 11 e \textit{gap} treino--teste de 5,11 pontos percentuais.
+Este trabalho propôs e avaliou uma abordagem híbrida de detecção de \textit{fake news} que combina \textit{fingerprints} SimHash de 64 bits, \textit{embeddings} LSA de 128 dimensões e uma rede MLP, com um protocolo que impede o vazamento de duplicatas, quase-duplicatas e pares alinhados entre treino e teste e que controla o viés de fonte. Sobre o corpus combinado de 14.400 notícias do Fake.Br e do FakeRecogna, a abordagem alcançou 92,53\% de acurácia (IC 95\%: 91,53--93,51\%), F1 ponderado de 0,9253, ROC-AUC de 0,9803 e MCC de 0,8507. O monitoramento da perda de validação mostrou memorização a partir da época 4, com \textit{early stopping} na época 12 e \textit{gap} treino--teste de 4,50 pontos percentuais. Por fonte, o desempenho foi de 94,72\% no Fake.Br e 90,35\% no FakeRecogna; sob comprimento pareado, caiu para 80,45\% e 89,59\%, respectivamente (90,41\% no global).
 
-Dois resultados redimensionam a contribuição. Primeiro, o \textit{baseline} TF-IDF + regressão logística obteve 97,15\% de acurácia e superou a proposta híbrida em 3,89 pontos percentuais, indicando que, neste corpus, a combinação de \textit{fingerprints} binários com LSA não agrega ganho sobre uma representação esparsa clássica. Segundo, a transferência para o repositório Central dos Fatos reduziu a acurácia para 58,97\%, evidenciando dependência de características específicas do corpus de origem e limitação de generalização.
+Dois resultados redimensionam a contribuição. Primeiro, o \textit{baseline} TF-IDF + regressão logística obteve 94,27\% $\pm$ 0,85 de acurácia, F1 de 0,9427 e ROC-AUC de 0,9877, superando a proposta híbrida em 1,74 ponto percentual, indicando que a combinação de \textit{fingerprints} binários com LSA não agrega ganho sobre uma representação esparsa clássica. Segundo, a transferência para o repositório Central dos Fatos reduziu a acurácia para 73,68\% (68,60\% com comprimento pareado), e o \textit{baseline} também venceu no OOD (75,59\%), evidenciando dependência de características específicas dos corpora de origem e limitação de generalização. A melhora em relação aos 62,21\% da execução anterior é associada ao conjunto de mudanças --- inclusão do FakeRecogna, normalização mais agressiva e balanceamento de fontes --- e não a uma ablação controlada.
 
-Como limitações, destacam-se: ausência de ablações de representação (SimHash isolado, \textit{embedding} isolado e diferentes tamanhos de \textit{fingerprint}), ausência de \textit{baselines} adicionais (\textit{k}-NN por Hamming e classe majoritária), uso de LSA em vez de \textit{embeddings} neurais profundos, validação cruzada agrupada não executada para seleção de hiperparâmetros e ausência de divisão temporal e \textit{leave-one-source-out}. A auditoria dos termos mais discriminativos, já realizada, revelou pistas residuais de estilo editorial (``leia também'', expressões temporais fixas) e de tema (nomes de políticos), o que reforça o risco de viés de fonte. Trabalhos futuros devem incorporar os experimentos de ablação, regularização explícita para reduzir o \textit{gap} e remoção mais agressiva dessas pistas. Em síntese, o estudo reforça que métricas altas em detecção de \textit{fake news} só são interpretáveis quando acompanhadas de controle de vazamento, \textit{baselines} fortes, intervalos de confiança e avaliação fora do domínio.
+Como limitações, destacam-se: ausência de ablações de representação (SimHash isolado, \textit{embedding} isolado e diferentes tamanhos de \textit{fingerprint}), ausência de \textit{baselines} adicionais (\textit{k}-NN por Hamming e classe majoritária), uso de LSA em vez de \textit{embeddings} neurais profundos, validação cruzada agrupada não executada para seleção de hiperparâmetros, ausência de divisão temporal e de \textit{leave-one-source-out} e ausência de análise por categoria. A auditoria de atalhos mostrou que artefatos editoriais caem de 82,99\% para 54,83\% após a normalização, mas metadados mais comprimento ainda atingem 87,95\%, o que reforça o risco de viés de fonte e de tamanho. Trabalhos futuros devem incorporar os experimentos de ablação, regularização explícita para reduzir o \textit{gap}, remoção mais agressiva das pistas residuais e avaliação sistemática por fonte e comprimento. Em síntese, o estudo reforça que métricas altas em detecção de \textit{fake news} só são interpretáveis quando acompanhadas de controle de vazamento, \textit{baselines} fortes, intervalos de confiança, avaliação por fonte e avaliação fora do domínio.
 
 \begin{thebibliography}{00}
 \bibitem[Wardle and Derakhshan(2017)]{wardle2017} C. Wardle and H. Derakhshan, ``Information disorder: Toward an interdisciplinary framework for research and policy making,'' Council of Europe, Strasbourg, 2017.
@@ -418,6 +486,7 @@ Como limitações, destacam-se: ausência de ablações de representação (SimH
 \bibitem[Reis et al.(2019)]{reis2019} J. C. S. Reis, A. Correia, F. Murai, A. Veloso, and F. Benevenuto, ``Supervised learning for fake news detection,'' \textit{IEEE Intell. Syst.}, vol. 34, no. 2, pp. 76--81, 2019.
 \bibitem[Reis(2020)]{reis2020} J. C. S. Reis, ``Towards automatic fake news detection in digital platforms: properties, limitations, and applications,'' Ph.D. dissertation, Dept. Ciência da Computação, Universidade Federal de Minas Gerais, Belo Horizonte, Brazil, 2020.
 \bibitem[Souza et al.(2020)]{souza2020} F. Souza, R. Nogueira, and R. Lotufo, ``BERTimbau: Pretrained BERT models for Brazilian Portuguese,'' in \textit{Proc. 9th Brazilian Conf. Intell. Syst. (BRACIS)}, Rio Grande, Brazil, 2020, pp. 403--417.
+\bibitem[Garcia et al.(2022)]{garcia2022} G. L. Garcia, L. C. S. Afonso, and J. P. Papa, ``FakeRecogna: A new Brazilian corpus for fake news detection,'' in \textit{Computational Processing of the Portuguese Language (PROPOR)}. Cham, Switzerland: Springer, 2022, pp. 57--67.
 \bibitem[Monteiro et al.(2018)]{monteiro2018} R. A. Monteiro, R. L. S. Santos, T. A. S. Pardo, T. A. de Almeida, E. E. S. Ruiz, and O. A. Vale, ``Contributions to the study of fake news in Portuguese: New corpus and automatic detection results,'' in \textit{Computational Processing of the Portuguese Language (PROPOR)}, Lecture Notes in Computer Science, vol. 11122. Cham, Switzerland: Springer, 2018, pp. 324--334.
 \bibitem[Santos et al.(2018)]{santos2018} R. L. S. Santos, R. A. Monteiro, and T. A. S. Pardo, ``The Fake.Br corpus -- a corpus of fake news for Brazilian Portuguese,'' extended abstract, \textit{OpenCor}, NILC, Univ. S\~ao Paulo, 2018.
 \bibitem[Silva et al.(2020)]{silva2020} R. M. Silva, R. L. S. Santos, T. A. Almeida, and T. A. S. Pardo, ``Towards automatically filtering fake news in Portuguese,'' \textit{Expert Syst. Appl.}, vol. 146, art. 113199, 2020.
